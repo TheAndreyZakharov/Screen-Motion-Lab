@@ -9,6 +9,11 @@ guard CommandLine.arguments.count == 2,
 let destination = URL(fileURLWithPath: CommandLine.arguments[1])
 
 let side = 1024
+// Keep the visible mark in the Dock close to the apparent size of Apple's
+// system icons. macOS draws our custom icon edge-to-edge, while many system
+// icons include their own transparent optical margins.
+let artworkScale: CGFloat = 0.80
+let artworkInset = CGFloat(side) * (1 - artworkScale) / 2
 let colorSpace = CGColorSpaceCreateDeviceRGB()
 guard let context = CGContext(
     data: nil,
@@ -25,6 +30,9 @@ func color(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat =
 }
 
 let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+context.saveGState()
+context.translateBy(x: artworkInset, y: artworkInset)
+context.scaleBy(x: artworkScale, y: artworkScale)
 let iconShape = CGPath(roundedRect: bounds, cornerWidth: 224, cornerHeight: 224, transform: nil)
 context.addPath(iconShape)
 context.clip()
@@ -57,6 +65,7 @@ context.setLineWidth(32)
 context.setLineCap(.round)
 context.setLineJoin(.round)
 context.strokePath()
+context.restoreGState()
 
 guard let image = context.makeImage() else { fatalError("Could not render icon image.") }
 let bitmap = NSBitmapImageRep(cgImage: image)

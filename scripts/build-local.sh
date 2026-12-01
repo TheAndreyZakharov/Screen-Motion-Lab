@@ -71,6 +71,8 @@ if [[ -d "$LOCAL_EXTENSION_PATH" ]]; then
 fi
 codesign --force --deep --sign - "$LOCAL_APP_PATH"
 codesign --verify --deep --strict "$LOCAL_APP_PATH"
+"/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister" \
+  -f -R "$LOCAL_APP_PATH"
 ARCHIVE_NAME="ScreenMotionLab-macOS-arm64.zip"
 ARCHIVE_PATH="$LOCAL_OUTPUT_PATH/$ARCHIVE_NAME"
 CHECKSUM_PATH="$ARCHIVE_PATH.sha256"

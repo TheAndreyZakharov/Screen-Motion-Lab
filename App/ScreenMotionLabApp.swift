@@ -80,6 +80,12 @@ final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate 
     weak var model: AppModel?
     private var restartRequested = false
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+              let icon = NSImage(contentsOf: iconURL) else { return }
+        NSApp.applicationIconImage = icon
+    }
+
     func restartApplication() {
         guard !restartRequested else { return }
         restartRequested = true
