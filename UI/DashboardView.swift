@@ -1,0 +1,2949 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+private enum LabSection: String, CaseIterable {
+    case dashboard = "Capture"
+    case scene = "Scene"
+    case camera = "Camera"
+    case appearance = "Appearance"
+    case output = "Output"
+    case audio = "Audio"
+    case integrations = "Integrations"
+    case privacy = "Privacy"
+    case hotkeys = "Hotkeys"
+    case performance = "Performance"
+    case diagnostics = "Diagnostics"
+    case general = "General"
+
+    var symbol: String {
+        switch self {
+        case .dashboard: "square.grid.2x2.fill"
+        case .scene: "rectangle.on.rectangle"
+        case .camera: "viewfinder"
+        case .appearance: "sparkles"
+        case .output: "dot.radiowaves.left.and.right"
+        case .audio: "speaker.wave.2.fill"
+        case .integrations: "point.3.connected.trianglepath.dotted"
+        case .privacy: "hand.raised.fill"
+        case .hotkeys: "keyboard"
+        case .performance: "gauge.with.dots.needle.67percent"
+        case .diagnostics: "waveform.path.ecg.rectangle"
+        case .general: "gearshape"
+        }
+    }
+}
+
+private enum QuickCaptureMode: String, CaseIterable, Identifiable {
+    case smart
+    case fullScreen
+    case selectedWindow
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .smart: "Active app"
+        case .fullScreen: "Entire screen"
+        case .selectedWindow: "Specific window"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .smart: "Follows the window you switch to"
+        case .fullScreen: "Shows the full display"
+        case .selectedWindow: "Places one app over a clean background"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .smart: "macwindow.on.rectangle"
+        case .fullScreen: "display"
+        case .selectedWindow: "rectangle.inset.filled"
+        }
+    }
+}
+
+private struct WindowSelectionControl: View {
+    let title: String
+    let placeholder: String
+    let windows: [WindowDescriptor]
+    @Binding var selection: UInt32?
+    @State private var isPresented = false
+
+    private var selectedWindow: WindowDescriptor? {
+        windows.first(where: { $0.id == selection })
+    }
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            HStack(spacing: 10) {
+                Text(title)
+                    .foregroundStyle(.secondary)
+                Text(selectedWindow.map { "\($0.applicationName) — \($0.title)" } ?? placeholder)
+                    .foregroundStyle(selectedWindow == nil ? .secondary : .primary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.system(size: 13, weight: .medium))
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.labSeparator, lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            ScrollView {
+                VStack(spacing: 4) {
+                    if windows.isEmpty {
+                        Text("No available windows. Refresh the window list or choose a display source.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+                            .padding(.horizontal, 12)
+                    }
+                    ForEach(windows) { window in
+                        Button {
+                            selection = window.id
+                            isPresented = false
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "macwindow")
+                                    .foregroundStyle(Color.labBlue)
+                                    .frame(width: 20)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(window.title).lineLimit(1)
+                                    Text("\(window.applicationName) · \(window.width) × \(window.height)")
+                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                if selection == window.id {
+                                    Image(systemName: "checkmark").foregroundStyle(Color.labBlue)
+                                }
+                            }
+                            .font(.system(size: 12, weight: selection == window.id ? .semibold : .regular))
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                            .background(selection == window.id ? Color.labBlue.opacity(0.12) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+            }
+            .frame(width: 400, height: min(max(CGFloat(windows.count) * 52 + 16, 84), 380))
+        }
+    }
+}
+
+struct DashboardView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var configuration: ConfigurationStore
+    @ObservedObject private var obsClient: OBSWebSocketClient
+    @ObservedObject private var cameraExtension: CameraExtensionManager
+    @ObservedObject private var obsSystemAudioBridge: OBSSystemAudioBridge
+    @Environment(\.openWindow) private var openWindow
+    @AppStorage("screenMotionLab.advancedSettingsEnabled") private var advancedSettingsEnabled = false
+    @AppStorage("screenMotionLab.interfaceAppearance") private var interfaceAppearanceRawValue = InterfaceAppearance.system.rawValue
+    @State private var selection: LabSection = .dashboard
+    @State private var advancedNavigationExpanded = false
+    @State private var renameProfilePresented = false
+    @State private var deleteProfilePresented = false
+    @State private var resetProfilePresented = false
+    @State private var profileName = ""
+    @State private var profileError: String?
+    @State private var didShowProfileRecoveryNotice = false
+    @State private var pendingProfileImport: Data?
+    @State private var recordingShortcutAction: ShortcutAction?
+    @State private var obsPassword = ""
+    @State private var showEnableLocalOBSConfirmation = false
+    @State private var selectedApplicationRuleBundleIdentifier = ""
+
+    init(model: AppModel, configuration: ConfigurationStore) {
+        self.model = model
+        self.configuration = configuration
+        self.obsClient = model.obsWebSocketClient
+        self.cameraExtension = model.cameraExtensionManager
+        self.obsSystemAudioBridge = model.obsSystemAudioBridge
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle().fill(Color.labSeparator).frame(width: 1)
+            dashboard
+        }
+        .frame(minWidth: 1080, minHeight: 700)
+        .background(Color.labBackground)
+        .sheet(isPresented: Binding(
+            get: { model.manualSourcePickerPresented },
+            set: { if !$0 { model.dismissManualSourcePicker() } }
+        )) {
+            ManualCaptureSourcePicker(model: model)
+                .frame(minWidth: 560, minHeight: 500)
+        }
+        .task {
+            await model.refreshAvailableWindows()
+            model.refreshAvailableDisplays()
+            obsPassword = model.obsWebSocketClient.savedPassword
+            if !didShowProfileRecoveryNotice, let recoveryNotice = configuration.recoveryNotice {
+                didShowProfileRecoveryNotice = true
+                profileError = recoveryNotice
+            } else if let persistenceError = configuration.persistenceError {
+                profileError = persistenceError
+            }
+        }
+        .onChange(of: selection) { _, newValue in
+            if newValue != .dashboard && newValue != .output && newValue != .audio {
+                advancedNavigationExpanded = true
+            }
+        }
+        .onChange(of: configuration.persistenceError) { _, error in
+            if let error { profileError = error }
+        }
+        .alert("Rename profile", isPresented: $renameProfilePresented) {
+            TextField("Profile name", text: $profileName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                guard !profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    profileError = "Enter a profile name."
+                    return
+                }
+                configuration.renameSelectedProfile(profileName)
+            }
+        } message: {
+            Text("Choose a name for the active profile.")
+        }
+        .confirmationDialog("Delete this profile?", isPresented: $deleteProfilePresented, titleVisibility: .visible) {
+            Button("Delete Profile", role: .destructive) { configuration.deleteSelectedProfile() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The active profile and its settings will be removed.")
+        }
+        .confirmationDialog("Reset this profile?", isPresented: $resetProfilePresented, titleVisibility: .visible) {
+            Button("Reset Profile", role: .destructive) { configuration.resetSelectedProfile() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("All settings in the active profile will return to their defaults.")
+        }
+        .alert("Could not complete action", isPresented: Binding(
+            get: { profileError != nil },
+            set: { if !$0 { profileError = nil } }
+        )) {
+            Button("OK", role: .cancel) { profileError = nil }
+        } message: {
+            Text(profileError ?? "Unknown error")
+        }
+        .confirmationDialog("Import profiles", isPresented: Binding(
+            get: { pendingProfileImport != nil },
+            set: { if !$0 { pendingProfileImport = nil } }
+        ), titleVisibility: .visible) {
+            Button("Add to existing profiles") { applyProfileImport(replacing: false) }
+            Button("Replace all profiles", role: .destructive) { applyProfileImport(replacing: true) }
+            Button("Cancel", role: .cancel) { pendingProfileImport = nil }
+        } message: {
+            Text("Choose whether to merge profiles from the selected file or replace the current profile library.")
+        }
+        .confirmationDialog("Enable local OBS audio controls?", isPresented: $showEnableLocalOBSConfirmation, titleVisibility: .visible) {
+            Button("Quit OBS, enable server and reconnect") {
+                Task { await obsClient.enableLocalOBSIntegration() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("OBS will close, so finish any recording or stream first. Screen Motion Lab will enable its password-protected WebSocket server, keep the current password and port, then reopen OBS. The server may be reachable from your local network and stays enabled until you turn it off in OBS.")
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(LinearGradient(colors: [Color.labBlue, Color.labViolet], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "viewfinder")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 38, height: 38)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("SCREEN MOTION")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .tracking(0.7)
+                    Text("LAB")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .tracking(2.4)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            .padding(.horizontal, 5)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("WORKSPACE")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(1.2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 5)
+
+                sectionButton(.dashboard)
+                sectionButton(.output)
+                sectionButton(.audio)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        advancedNavigationExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .rotationEffect(.degrees(advancedNavigationExpanded ? 90 : 0))
+                            .frame(width: 12)
+                        Image(systemName: "slider.horizontal.3")
+                            .frame(width: 19)
+                        Text("Advanced settings")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if advancedNavigationExpanded {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach([
+                            LabSection.scene,
+                            .camera,
+                            .appearance,
+                            .integrations,
+                            .privacy,
+                            .hotkeys,
+                            .performance,
+                            .diagnostics,
+                            .general
+                        ], id: \.self) { section in
+                            sectionButton(section, isNested: true)
+                        }
+                    }
+                    .padding(.leading, 8)
+                    .padding(.top, 5)
+                }
+            }
+
+            Spacer()
+
+            HStack(spacing: 9) {
+                Circle()
+                    .fill(model.isCapturing ? Color.labGreen : Color.labMuted)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.isCapturing ? "OUTPUT ACTIVE" : "OUTPUT STOPPED")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .tracking(0.6)
+                    Text("Apple Silicon · macOS")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 11))
+        }
+        .padding(18)
+        .frame(width: 218)
+        .background(Color.labSidebar)
+    }
+
+    private func sectionButton(_ section: LabSection, isNested: Bool = false) -> some View {
+        Button {
+            selection = section
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: section.symbol)
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 19)
+                Text(section.rawValue).font(.system(size: 13, weight: selection == section ? .semibold : .regular))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(selection == section ? Color.primary : Color.secondary)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .background(selection == section ? Color.labSelection : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, isNested ? 2 : 0)
+        .disabled(section == .audio && !model.outputsSystemAudioToOBS)
+        .opacity(section == .audio && !model.outputsSystemAudioToOBS ? 0.42 : 1)
+    }
+
+    private var dashboard: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                header
+                if selection == .dashboard {
+                    quickCaptureControls
+                    liveOutput
+                    metrics
+                    sourceCard
+                } else {
+                    sectionSummary(selection)
+                }
+            }
+            .padding(.horizontal, 34)
+            .padding(.top, 28)
+            .padding(.bottom, 32)
+            .frame(maxWidth: 1180, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .background(Color.labBackground)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(selection.rawValue)
+                        .font(.system(size: 25, weight: .semibold, design: .rounded))
+                    Text(selection == .dashboard ? "Inspect the selected source and live output." : "Configure your complete live composition.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                HStack(spacing: 8) {
+                    Circle().fill(model.isRecording ? Color.labRed : (model.isCapturing ? Color.labGreen : Color.labMuted)).frame(width: 7, height: 7)
+                    Text(model.isRecording ? "Recording" : model.status.title)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.labControlSurface, in: Capsule())
+                Button {
+                    model.toggleEmergencyPrivacyShield()
+                } label: {
+                    Label(
+                        model.isEmergencyPrivacyShieldActive ? "Resume output" : "Hide output",
+                        systemImage: model.isEmergencyPrivacyShieldActive ? "play.fill" : "eye.slash.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(model.isEmergencyPrivacyShieldActive ? Color.labGreen : Color.labRed)
+                .disabled(model.isEmergencyPrivacyShieldActive && !model.privacyProtectionAvailable)
+                .help(model.isEmergencyShortcutRegistered
+                    ? "Emergency privacy shield · Control–Option–Command–P"
+                    : "Global shortcut unavailable. Use this button to hide the output.")
+            }
+            HStack {
+                profilePicker
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var profilePicker: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(BuiltInScenePreset.allCases) { preset in
+                        Button {
+                            configuration.scene = preset.applying(to: configuration.scene)
+                        } label: { Text(preset.title) }
+                        .help(preset.description)
+                    }
+                } label: {
+                    Label("Presets", systemImage: "slider.horizontal.3")
+                        .frame(minWidth: 90, minHeight: 30)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderedButton)
+                .help("Apply a built-in scene preset to the active profile")
+
+                Picker("Profile", selection: Binding(
+                    get: { configuration.selectedProfileID },
+                    set: { configuration.selectProfile($0) }
+                )) {
+                    ForEach(configuration.profiles) { profile in
+                        Text(profile.name).tag(profile.id)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 180)
+                .help("Active profile")
+            }
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 6) {
+                Button {
+                    configuration.createProfile(named: "Profile")
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.bordered)
+                .frame(minWidth: 36, minHeight: 34)
+                .help("Create profile from current settings")
+
+                Button {
+                    configuration.duplicateSelectedProfile()
+                } label: {
+                    Image(systemName: "plus.square.on.square")
+                }
+                .buttonStyle(.bordered)
+                .frame(minWidth: 36, minHeight: 34)
+                .help("Duplicate active profile")
+
+                Menu {
+                    Button("Rename…", systemImage: "pencil") {
+                        profileName = configuration.profiles.first(where: { $0.id == configuration.selectedProfileID })?.name ?? ""
+                        renameProfilePresented = true
+                    }
+                    Button("Reset to defaults…", systemImage: "arrow.counterclockwise") {
+                        resetProfilePresented = true
+                    }
+                    Divider()
+                    Button("Import profiles…", systemImage: "square.and.arrow.down", action: importProfiles)
+                    Button("Export profiles…", systemImage: "square.and.arrow.up", action: exportProfiles)
+                    Divider()
+                    Button("Delete profile…", systemImage: "trash", role: .destructive) {
+                        deleteProfilePresented = true
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+                .menuStyle(.borderedButton)
+                .frame(minWidth: 36, minHeight: 34)
+                .help("Profile actions")
+            }
+        }
+    }
+
+    private func importProfiles() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Screen Motion Lab Profiles"
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            let hasAccess = url.startAccessingSecurityScopedResource()
+            defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
+            do {
+                pendingProfileImport = try Data(contentsOf: url)
+            } catch {
+                profileError = error.localizedDescription
+            }
+        }
+    }
+
+    private func exportProfiles() {
+        let panel = NSSavePanel()
+        panel.title = "Export Screen Motion Lab Profiles"
+        panel.nameFieldStringValue = "Screen Motion Lab Profiles.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try configuration.exportProfiles().write(to: url, options: .atomic)
+            } catch {
+                profileError = error.localizedDescription
+            }
+        }
+    }
+
+    private func chooseBackgroundImage() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Background Photo, GIF, or Video"
+        panel.allowedContentTypes = [.image, .movie]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                configuration.scene.backgroundImageBookmark = try url.bookmarkData(
+                    options: [],
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                )
+            } catch {
+                profileError = error.localizedDescription
+            }
+        }
+    }
+
+    private func chooseCursorImage() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Custom Cursor Image"
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                var settings = configuration.scene.cursor
+                settings.imageBookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                configuration.scene.cursorConfiguration = settings
+            } catch {
+                profileError = error.localizedDescription
+            }
+        }
+    }
+
+    private var cursorSettings: CursorConfiguration { configuration.scene.cursor }
+
+    private func cursorBinding<Value>(_ keyPath: WritableKeyPath<CursorConfiguration, Value>) -> Binding<Value> {
+        Binding(
+            get: { configuration.scene.cursor[keyPath: keyPath] },
+            set: { value in
+                var settings = configuration.scene.cursor
+                settings[keyPath: keyPath] = value
+                settings.normalize()
+                configuration.scene.cursorConfiguration = settings
+            }
+        )
+    }
+
+    private func cursorColorBinding(_ keyPath: WritableKeyPath<CursorConfiguration, RGBAColor>) -> Binding<Color> {
+        Binding(
+            get: {
+                let color = configuration.scene.cursor[keyPath: keyPath]
+                return Color(red: Double(color.red), green: Double(color.green), blue: Double(color.blue), opacity: Double(color.alpha))
+            },
+            set: { color in
+                let nsColor = NSColor(color).usingColorSpace(.deviceRGB) ?? .white
+                var settings = configuration.scene.cursor
+                settings[keyPath: keyPath] = RGBAColor(
+                    red: Float(nsColor.redComponent),
+                    green: Float(nsColor.greenComponent),
+                    blue: Float(nsColor.blueComponent),
+                    alpha: Float(nsColor.alphaComponent)
+                )
+                configuration.scene.cursorConfiguration = settings
+            }
+        )
+    }
+
+    private func applyProfileImport(replacing: Bool) {
+        guard let data = pendingProfileImport else { return }
+        pendingProfileImport = nil
+        do {
+            try configuration.importProfiles(from: data, replacing: replacing)
+        } catch {
+            profileError = error.localizedDescription
+        }
+    }
+
+    private var liveOutput: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if model.isRecording {
+                Label("RECORDING PROCESSED VIDEO", systemImage: "record.circle.fill")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(0.7)
+                    .foregroundStyle(Color.labRed)
+            }
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("CAPTURE PREVIEW")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .tracking(1.2)
+                        .foregroundStyle(.secondary)
+                    Text(model.sourceName)
+                        .font(.system(size: 14, weight: .medium))
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    openWindow(id: "live-preview")
+                } label: {
+                    Label("Open preview", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                Button {
+                    model.toggleFrameFreeze()
+                } label: {
+                    Label(model.isFrameFrozen ? "Resume" : "Freeze", systemImage: model.isFrameFrozen ? "play.fill" : "snowflake")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!model.isCapturing)
+            }
+
+            ZStack {
+                Color.black
+                MetalPreviewView(
+                    frameBuffer: model.outputFrameBuffer,
+                    colorSpace: configuration.scene.activeOutputColorSpace,
+                    maximumFrameRate: configuration.scene.previewFrameRate,
+                    quality: configuration.scene.previewQuality
+                )
+
+                if !model.hasFrame {
+                    VStack(spacing: 13) {
+                        ZStack {
+                            Circle().fill(Color.white.opacity(0.06)).frame(width: 58, height: 58)
+                            Image(systemName: model.isCapturing ? "viewfinder" : "rectangle.dashed.badge.record")
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.78))
+                        }
+                        VStack(spacing: 5) {
+                            Text(model.isCapturing ? "Waiting for the first frame" : "Your live output appears here")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("Choose a display or a window to preview the composition.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        if !model.isCapturing {
+                            Button("Choose source") { model.chooseSource() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color.labBlue)
+                                .padding(.top, 3)
+                        }
+                    }
+                    .padding(24)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
+                }
+            }
+            .aspectRatio(
+                CGFloat(configuration.scene.outputWidth) / CGFloat(max(configuration.scene.outputHeight, 1)),
+                contentMode: .fit
+            )
+            .overlay {
+                Rectangle().stroke(Color.labSeparator, lineWidth: 1)
+            }
+
+            if let error = model.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.labRed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !model.privacyProtectionAvailable {
+                Label("Output is hidden until all privacy masks are available.", systemImage: "hand.raised.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.labOrange)
+            }
+            if model.isEmergencyPrivacyShieldActive {
+                Label("Emergency privacy shield is active. Resume explicitly when it is safe.", systemImage: "eye.slash.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.labRed)
+            }
+            if !model.isEmergencyShortcutRegistered {
+                Label("Global emergency shortcut is unavailable; use Hide output here.", systemImage: "keyboard.badge.ellipsis")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.labOrange)
+            }
+
+            HStack(spacing: 9) {
+                Button {
+                    model.chooseSource()
+                } label: {
+                    Label(model.isCapturing ? "Change source" : "Select source", systemImage: "rectangle.dashed.badge.record")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.labBlue)
+                .disabled(model.status == .choosingSource || model.status == .starting)
+
+                if model.isCapturing {
+                    Button(role: .destructive) {
+                        Task { await model.stopCapture() }
+                    } label: {
+                        Label("Stop output", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Spacer()
+                Text(model.outputSize)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(18)
+        .background(Color.labPanel, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.labSeparator, lineWidth: 1)
+        }
+    }
+
+    private var quickCaptureMode: QuickCaptureMode {
+        if configuration.scene.sceneMode == .selectedWindowOnBackground { return .selectedWindow }
+        switch configuration.scene.camera.mode {
+        case .fullScreen: return .fullScreen
+        default: return .smart
+        }
+    }
+
+    private var quickCaptureControls: some View {
+        SettingsCard(title: "What should the stream show?", subtitle: "Choose a simple mode. Smart follows the app window you switch to.") {
+            HStack(spacing: 10) {
+                ForEach(QuickCaptureMode.allCases) { mode in
+                    Button {
+                        setQuickCaptureMode(mode)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 9) {
+                            Image(systemName: mode.symbol)
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(quickCaptureMode == mode ? Color.labBlue : Color.secondary)
+                            Text(mode.title)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(mode.subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 82, alignment: .leading)
+                        .padding(12)
+                        .background(quickCaptureMode == mode ? Color.labBlue.opacity(0.12) : Color.labControlSurface,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(quickCaptureMode == mode ? Color.labBlue.opacity(0.55) : Color.labSeparator, lineWidth: 1)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Image(systemName: "square.on.square")
+                    .foregroundStyle(Color.labBlue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("All monitors as one canvas")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Uses their arrangement in macOS. All capture modes can reach every display.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("All monitors as one canvas", isOn: $configuration.scene.capturesAllDisplays)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            .padding(.top, 6)
+
+            HStack(spacing: 12) {
+                Label("Follow cursor", systemImage: "cursorarrow.motionlines")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Toggle("Follow cursor", isOn: Binding(
+                    get: { configuration.scene.cursorFollowOverlayEnabled },
+                    set: { enabled in
+                        if configuration.scene.camera.mode == .cursorFollow {
+                            configuration.scene.camera.mode = .fullScreen
+                        }
+                        configuration.scene.cursorFollowOverlayEnabled = enabled
+                        if enabled {
+                            configuration.scene.camera.minimumZoom = 1
+                            configuration.scene.camera.maximumZoom = max(configuration.scene.camera.maximumZoom, 4)
+                            configuration.scene.camera.transitionStrategy = .smooth
+                            configuration.scene.camera.animationModel = .criticallyDampedSpring
+                            configuration.scene.camera.animationDuration = 0.24
+                            configuration.scene.camera.deadZone = 0.075
+                            configuration.scene.camera.hysteresis = 0.012
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
+            .padding(.top, 5)
+
+            if configuration.scene.cursorFollowOverlayEnabled {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Label("Cursor zoom", systemImage: "plus.magnifyingglass")
+                            .font(.system(size: 12, weight: .medium))
+                        Slider(value: Binding(
+                            get: { Double(configuration.scene.cursorFollowZoom) },
+                            set: { configuration.scene.cursorFollowZoom = Float($0) }
+                        ), in: 1 ... 4, step: 0.1)
+                        .accessibilityLabel("Cursor zoom")
+                        Text(String(format: "%.1f×", configuration.scene.cursorFollowZoom))
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                    Text("Move the pointer freely inside a small area; the view follows smoothly when it leaves that area.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            }
+            if quickCaptureMode != .selectedWindow {
+                HStack(spacing: 8) {
+                    Image(systemName: "macwindow.on.rectangle")
+                        .foregroundStyle(Color.labGreen)
+                    Text("\(quickCaptureMode == .smart ? "Following" : "Sharp area") · \(model.activeTargetWindowName)")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    Spacer()
+                    Toggle("Blur other windows", isOn: Binding(
+                        get: { configuration.scene.blurMode == .background },
+                        set: { setBackgroundBlur($0) }
+                    ))
+                    .toggleStyle(.switch)
+                }
+                .padding(.top, 4)
+            } else if quickCaptureMode == .selectedWindow {
+                if model.isDisplayCaptureSource {
+                    WindowSelectionControl(
+                        title: "Window",
+                        placeholder: "Choose an app window",
+                        windows: model.availableWindows,
+                        selection: Binding(
+                        get: { configuration.scene.selectedWindowID },
+                        set: { selectedID in
+                            configuration.scene.selectedWindowID = selectedID
+                            configuration.scene.selectedWindowBundleIdentifier = selectedID
+                                .flatMap { id in model.availableWindows.first(where: { $0.id == id })?.bundleIdentifier }
+                        }
+                    ))
+                    .frame(maxWidth: 520)
+                } else {
+                    HStack {
+                        Label("Choose a display first, then select the app window.", systemImage: "display")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Choose display") { model.chooseSource() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color.labBlue)
+                    }
+                }
+            }
+        }
+    }
+
+    private func setQuickCaptureMode(_ mode: QuickCaptureMode) {
+        var scene = configuration.scene
+        switch mode {
+        case .smart:
+            scene.sceneMode = .screen
+            scene.camera.mode = .smart
+            scene.blurMode = .background
+            scene.blurRadius = max(scene.blurRadius, 32)
+            scene.selectedWindowID = nil
+            scene.selectedWindowBundleIdentifier = nil
+        case .fullScreen:
+            scene.sceneMode = .screen
+            scene.camera.mode = .fullScreen
+            scene.selectedWindowID = nil
+            scene.selectedWindowBundleIdentifier = nil
+        case .selectedWindow:
+            scene.sceneMode = .selectedWindowOnBackground
+            scene.camera.mode = .manual
+            scene.fitMode = .fit
+            scene.blurMode = .off
+            if let activeWindowID = model.activeTargetWindowID {
+                scene.selectedWindowID = activeWindowID
+                scene.selectedWindowBundleIdentifier = model.availableWindows.first(where: { $0.id == activeWindowID })?.bundleIdentifier
+            }
+        }
+        configuration.scene = scene
+    }
+
+    private func setBackgroundBlur(_ enabled: Bool) {
+        var scene = configuration.scene
+        scene.blurMode = enabled ? .background : .off
+        if enabled {
+            scene.selectedWindowID = nil
+            scene.selectedWindowBundleIdentifier = nil
+        }
+        configuration.scene = scene
+    }
+
+    private var metrics: some View {
+        HStack(spacing: 12) {
+            MetricCard(title: "CAPTURE RATE", value: "\(model.frameRate) FPS", symbol: "waveform.path", accent: .labBlue)
+            MetricCard(title: "SOURCE SIZE", value: model.sourceSize, symbol: "rectangle.expand.vertical", accent: .labViolet)
+            MetricCard(title: "CAPTURE", value: model.isCapturing ? "Streaming" : "Standby", symbol: "record.circle", accent: model.isCapturing ? .labGreen : Color.labMuted)
+        }
+    }
+
+    private var sourceCard: some View {
+        HStack(spacing: 16) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 18))
+                .foregroundStyle(Color.labGreen)
+                .frame(width: 42, height: 42)
+                .background(Color.labGreen.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Private by design").font(.system(size: 13, weight: .semibold))
+                Text("Screen frames are processed locally on this Mac.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.labGreen)
+        }
+        .padding(16)
+        .background(Color.labPanel, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.labSeparator, lineWidth: 1) }
+    }
+
+    private func sectionSummary(_ section: LabSection) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: section.symbol)
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(Color.labBlue)
+                    .frame(width: 52, height: 52)
+                    .background(Color.labBlue.opacity(0.12), in: RoundedRectangle(cornerRadius: 15))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(section.rawValue).font(.system(size: 19, weight: .semibold))
+                    Text(sectionDescription(section)).font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+            }
+            switch section {
+            case .scene:
+                sceneControls
+            case .camera:
+                cameraControls
+            case .appearance:
+                appearanceControls
+            case .output:
+                outputControls
+            case .audio:
+                audioControls
+            case .integrations:
+                integrationsPanel
+            case .privacy:
+                privacyPanel
+            case .hotkeys:
+                hotkeyControls
+            case .performance:
+                performancePanel
+            case .diagnostics:
+                diagnosticsPanel
+            case .general:
+                generalPanel
+            case .dashboard:
+                liveOutput
+            }
+        }
+    }
+
+    private var sceneControls: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Scene source", subtitle: "Compose a display or a single selected window.") {
+                Picker("Scene mode", selection: $configuration.scene.sceneMode) {
+                    ForEach(SceneMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .pickerStyle(.segmented)
+                if configuration.scene.sceneMode == .selectedWindowOnBackground {
+                    WindowSelectionControl(
+                        title: "Foreground window",
+                        placeholder: "Choose a window",
+                        windows: model.availableWindows,
+                        selection: Binding(
+                        get: { configuration.scene.selectedWindowID },
+                        set: { windowID in
+                            configuration.scene.selectedWindowID = windowID
+                            configuration.scene.selectedWindowBundleIdentifier = windowID
+                                .flatMap { selectedID in model.availableWindows.first(where: { $0.id == selectedID })?.bundleIdentifier }
+                        }
+                    ))
+                    if configuration.scene.selectedWindowID.map({ selectedID in
+                        model.availableWindows.contains(where: { $0.id == selectedID })
+                    }) != true {
+                        Label("Choose the intended window. Screen content stays hidden until capture is verified.", systemImage: "hand.raised.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.labOrange)
+                    }
+                    Text("Select a display as the base source. Screen Motion Lab captures only the chosen window and places it over the neutral background.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Picker("Image placement", selection: $configuration.scene.fitMode) {
+                    ForEach(FitMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .pickerStyle(.segmented)
+                if configuration.scene.fitMode == .smart {
+                    Text("Smart Fit uses Fill when it crops no more than 12% of the source; larger crops use Fit. Automatic framing follows the active window or cursor.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                if configuration.scene.fitMode == .custom {
+                    LabeledSlider(title: "Placement scale", value: $configuration.scene.placementScale, range: 0.5 ... 2, suffix: "×")
+                    LabeledSlider(title: "Horizontal position", value: $configuration.scene.placementPositionX, range: 0 ... 1, suffix: "")
+                    LabeledSlider(title: "Vertical position", value: $configuration.scene.placementPositionY, range: 0 ... 1, suffix: "")
+                }
+            }
+            SettingsCard(title: "Blur", subtitle: "The selected effect is rendered on the GPU.") {
+                Picker("Blur mode", selection: $configuration.scene.blurMode) {
+                    ForEach(BlurMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .pickerStyle(.segmented)
+                if configuration.scene.blurMode != .off {
+                    LabeledSlider(title: "Strength", value: $configuration.scene.blurRadius, range: 1 ... 48, suffix: " px")
+                }
+                if configuration.scene.blurMode == .selectedWindows || configuration.scene.blurMode == .background {
+                    if configuration.scene.sceneMode == .screen {
+                        LabeledSlider(title: "Mask padding", value: $configuration.scene.blurMaskPadding, range: 0 ... 64, suffix: " pt")
+                    }
+                    if configuration.scene.blurMode == .background && configuration.scene.sceneMode == .screen {
+                        WindowSelectionControl(
+                            title: "Keep sharp",
+                            placeholder: "Choose a window",
+                            windows: model.availableWindows,
+                            selection: Binding(
+                            get: { configuration.scene.selectedWindowID },
+                            set: { windowID in
+                                configuration.scene.selectedWindowID = windowID
+                                configuration.scene.selectedWindowBundleIdentifier = windowID
+                                    .flatMap { selectedID in model.availableWindows.first(where: { $0.id == selectedID })?.bundleIdentifier }
+                            }
+                        ))
+                        if configuration.scene.selectedWindowID.map({ selectedID in
+                            model.availableWindows.contains(where: { $0.id == selectedID })
+                        }) != true {
+                            Label("Choose the intended focus window. Until then, the entire frame stays blurred.", systemImage: "eye.slash.fill")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.labOrange)
+                        }
+                        Text("The selected window stays sharp while the rest of the captured screen is blurred.")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    if configuration.scene.blurMode == .background
+                        && configuration.scene.sceneMode == .selectedWindowOnBackground {
+                        Text("The foreground window stays sharp. Blur is visible on a custom background image; flat and gradient backgrounds remain unchanged.")
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                }
+                if configuration.scene.blurMode == .selectedWindows
+                    || configuration.scene.blurMode == .background
+                    || configuration.scene.trackedWindows.contains(where: \.isPrivate) {
+                    windowMaskList
+                }
+            }
+            SettingsCard(title: "Always blur applications", subtitle: "These application windows stay blurred in every capture and blur mode.") {
+                HStack {
+                    Text("Passwords is protected by default. Add other applications from your Mac.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        chooseAlwaysBlurredApplication()
+                    } label: {
+                        Label("Add application…", systemImage: "plus")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                ForEach(model.alwaysBlurredApplications) { application in
+                    HStack(spacing: 10) {
+                        Image(systemName: "eye.slash.fill")
+                            .foregroundStyle(Color.labBlue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(application.name).font(.system(size: 12, weight: .medium))
+                            Text(application.bundleIdentifier)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if application.bundleIdentifier == AlwaysBlurredApplication.passwords.bundleIdentifier {
+                            Text("Default")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Remove") {
+                                model.removeAlwaysBlurredApplication(application.bundleIdentifier)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Text("Includes popups and dialogs when macOS exposes them as windows of the same application.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func chooseAlwaysBlurredApplication() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose an Application to Always Blur"
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            model.addAlwaysBlurredApplication(at: url)
+        }
+    }
+
+    private var generalPanel: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Launch at login", subtitle: "Register Screen Motion Lab as a macOS Login Item.") {
+                Toggle("Open Screen Motion Lab when I sign in", isOn: Binding(
+                    get: { model.launchAtLoginRequested },
+                    set: { model.setLaunchAtLogin($0) }
+                ))
+                Text(model.loginItemStatusDescription)
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                if model.loginItemStatus == .requiresApproval || model.loginItemStatus == .notFound {
+                    Button("Open Login Items Settings") { model.openLoginItemsSettings() }
+                        .buttonStyle(.bordered)
+                }
+            }
+            SettingsCard(title: "Capture at launch", subtitle: "Restore the last selected display, app or window when the app starts.") {
+                Toggle("Automatically start capture when the app opens", isOn: $model.automaticallyStartCapture)
+                Text("This setting is independent from launch at login. If macOS no longer offers the saved source, Screen Motion Lab opens the source picker.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            SettingsCard(title: "Appearance", subtitle: "Choose how Screen Motion Lab follows or overrides the macOS interface theme.") {
+                Picker("Interface theme", selection: $interfaceAppearanceRawValue) {
+                    ForEach(InterfaceAppearance.allCases) { appearance in
+                        Text(appearance.title).tag(appearance.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 420)
+            }
+        }
+    }
+
+    private var windowMaskList: some View {
+        let availableIDs = Set(model.availableWindows.map(\.id))
+        let visibleWindows = configuration.scene.sceneMode == .selectedWindowOnBackground
+            ? model.availableWindows.filter { $0.id == configuration.scene.selectedWindowID }
+            : model.availableWindows
+        let relevantPrivateIDs = configuration.scene.sceneMode == .selectedWindowOnBackground
+            ? Set(configuration.scene.selectedWindowID.map { [$0] } ?? [])
+            : Set(configuration.scene.trackedWindows.filter(\.isPrivate).map(\.id))
+        let unavailablePrivateWindows = configuration.scene.trackedWindows.filter {
+            relevantPrivateIDs.contains($0.id) && $0.isPrivate && !availableIDs.contains($0.id)
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Windows on screen").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button {
+                    Task { await model.refreshAvailableWindows() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if visibleWindows.isEmpty {
+                Text(configuration.scene.sceneMode == .selectedWindowOnBackground
+                    ? "The selected foreground window is unavailable. Choose another window above."
+                    : "No windows are available. Start screen recording permission and refresh the list.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            } else {
+                ForEach(visibleWindows) { window in
+                    let isAlwaysBlurred = model.alwaysBlurredApplications.contains {
+                        $0.bundleIdentifier == window.bundleIdentifier
+                    }
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(window.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                            Text(window.applicationName).font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if isAlwaysBlurred {
+                            Text("Always blurred")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Color.labBlue)
+                        }
+                        Toggle("Blur", isOn: Binding(
+                            get: { isAlwaysBlurred || (configuration.scene.trackedWindows.first(where: { $0.id == window.id })?.shouldBlur ?? false) },
+                            set: { setTrackedWindow(window.id, blur: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(isAlwaysBlurred)
+                        .help(isAlwaysBlurred ? "This application is always blurred" : "Blur this window")
+                        Toggle("Private", isOn: Binding(
+                            get: { configuration.scene.trackedWindows.first(where: { $0.id == window.id })?.isPrivate ?? false },
+                            set: { setTrackedWindow(window.id, isPrivate: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .help("Cover this window with an opaque privacy mask")
+                    }
+                    .padding(.vertical, 5)
+                    if window.id != visibleWindows.last?.id {
+                        Divider().opacity(0.5)
+                    }
+                }
+            }
+            if !unavailablePrivateWindows.isEmpty {
+                Divider()
+                Label("Private window masks are unavailable. Output stays hidden until each stale rule is removed or its window returns.", systemImage: "hand.raised.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.labOrange)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(unavailablePrivateWindows) { window in
+                    HStack {
+                        Text("Unavailable private window · \(window.id)")
+                            .font(.system(size: 11, design: .monospaced))
+                        Spacer()
+                        Button("Remove privacy rule") {
+                            setTrackedWindow(window.id, isPrivate: false)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        }
+    }
+
+    private func setTrackedWindow(_ id: UInt32, blur: Bool? = nil, isPrivate: Bool? = nil) {
+        var tracked = configuration.scene.trackedWindows
+        if let index = tracked.firstIndex(where: { $0.id == id }) {
+            if let blur { tracked[index].shouldBlur = blur }
+            if let isPrivate { tracked[index].isPrivate = isPrivate }
+            if !tracked[index].shouldBlur && !tracked[index].isPrivate {
+                tracked.remove(at: index)
+            }
+        } else {
+            tracked.append(TrackedWindow(id: id, shouldBlur: blur ?? false, isPrivate: isPrivate ?? false))
+        }
+        configuration.scene.trackedWindows = tracked
+    }
+
+    private var cameraControls: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Framing", subtitle: "Tune the virtual camera position and zoom.") {
+                Toggle("Show expert camera controls", isOn: $advancedSettingsEnabled)
+                Picker("Camera mode", selection: Binding(
+                    get: { configuration.scene.camera.mode },
+                    set: { model.setCameraMode($0) }
+                )) {
+                    ForEach(CameraBehaviorMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .frame(maxWidth: 320)
+                .disabled(configuration.scene.sceneMode != .screen)
+                Toggle("Reduce camera motion", isOn: $configuration.scene.camera.reducesMotion)
+                    .disabled(configuration.scene.sceneMode != .screen)
+                Text("Camera targets switch instantly when this option or macOS Reduce Motion is enabled.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                if model.systemReduceMotionEnabled {
+                    Label("macOS Reduce Motion is enabled and always takes effect.", systemImage: "figure.walk.motion")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.labBlue)
+                }
+                if configuration.scene.sceneMode != .screen {
+                    Text("Camera modes apply to screen composition. The selected-window scene has independent framing controls.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if configuration.scene.sceneMode == .screen && configuration.scene.camera.mode == .regionFocus {
+                    LabeledSlider(title: "Region left", value: $configuration.scene.camera.regionX, range: 0 ... 0.95, suffix: "")
+                    LabeledSlider(title: "Region top", value: $configuration.scene.camera.regionY, range: 0 ... 0.95, suffix: "")
+                    LabeledSlider(title: "Region width", value: $configuration.scene.camera.regionWidth, range: 0.05 ... (1 - configuration.scene.camera.regionX), suffix: "")
+                    LabeledSlider(title: "Region height", value: $configuration.scene.camera.regionHeight, range: 0.05 ... (1 - configuration.scene.camera.regionY), suffix: "")
+                    Text("Region coordinates are normalized to the selected display.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if configuration.scene.sceneMode == .screen
+                    && configuration.scene.camera.mode == .clickFocus
+                    && !model.inputMonitoringPermissionGranted {
+                    HStack(spacing: 10) {
+                        Label("Input Monitoring is required for click focus.", systemImage: "hand.raised.fill")
+                            .font(.system(size: 11)).foregroundStyle(.orange)
+                        Button("Open Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                LabeledSlider(title: "Fallback zoom", value: $configuration.scene.camera.defaultZoom, range: configuration.scene.camera.minimumZoom ... configuration.scene.camera.maximumZoom, suffix: "×")
+                if advancedSettingsEnabled {
+                    LabeledSlider(title: "Minimum zoom", value: $configuration.scene.camera.minimumZoom, range: 0.5 ... configuration.scene.camera.maximumZoom, suffix: "×")
+                    LabeledSlider(title: "Maximum zoom", value: $configuration.scene.camera.maximumZoom, range: configuration.scene.camera.minimumZoom ... 8, suffix: "×")
+                    LabeledSlider(title: "Horizontal focus", value: $configuration.scene.camera.centerX, range: 0 ... 1, suffix: "")
+                        .disabled(configuration.scene.camera.isAutomatic)
+                    LabeledSlider(title: "Vertical focus", value: $configuration.scene.camera.centerY, range: 0 ... 1, suffix: "")
+                        .disabled(configuration.scene.camera.isAutomatic)
+                    LabeledSlider(title: "Window padding", value: $configuration.scene.camera.windowPadding, range: 0 ... 0.35, suffix: "")
+                }
+            }
+            if advancedSettingsEnabled {
+            SettingsCard(title: "Motion", subtitle: "Control how the camera follows changes in context.") {
+                Picker("Animation model", selection: $configuration.scene.camera.animationModel) {
+                    ForEach(CameraAnimationModel.allCases) { model in Text(model.title).tag(model) }
+                }
+                .frame(maxWidth: 320)
+                LabeledSlider(title: "Animation duration", value: $configuration.scene.camera.animationDuration, range: 0.05 ... 3, suffix: " s")
+                LabeledSlider(title: "Movement speed", value: $configuration.scene.camera.movementSpeed, range: 0.1 ... 4, suffix: "×")
+                LabeledSlider(title: "Zoom speed", value: $configuration.scene.camera.zoomSpeed, range: 0.1 ... 4, suffix: "×")
+                LabeledSlider(title: "Acceleration", value: $configuration.scene.camera.acceleration, range: 0.1 ... 100, suffix: "")
+                LabeledSlider(title: "Deceleration", value: $configuration.scene.camera.deceleration, range: 0.1 ... 100, suffix: "")
+                LabeledSlider(title: "Maximum velocity", value: $configuration.scene.camera.maximumVelocity, range: 0.1 ... 10, suffix: "")
+                LabeledSlider(title: "Motion sensitivity", value: $configuration.scene.camera.motionSensitivity, range: 0.1 ... 3, suffix: "×")
+                if configuration.scene.camera.animationModel == .spring || configuration.scene.camera.animationModel == .criticallyDampedSpring {
+                    LabeledSlider(title: "Spring stiffness", value: $configuration.scene.camera.springStiffness, range: 1 ... 500, suffix: "")
+                    if configuration.scene.camera.animationModel == .spring {
+                        LabeledSlider(title: "Damping", value: $configuration.scene.camera.damping, range: 0 ... 100, suffix: "")
+                        LabeledSlider(title: "Overshoot", value: $configuration.scene.camera.overshoot, range: 0 ... 0.5, suffix: "")
+                    }
+                }
+                if configuration.scene.camera.animationModel == .custom {
+                    LabeledSlider(title: "Curve control 1 X", value: $configuration.scene.camera.customCurveControl1X, range: 0 ... 1, suffix: "")
+                    LabeledSlider(title: "Curve control 1 Y", value: $configuration.scene.camera.customCurveControl1Y, range: 0 ... 1, suffix: "")
+                    LabeledSlider(title: "Curve control 2 X", value: $configuration.scene.camera.customCurveControl2X, range: 0 ... 1, suffix: "")
+                    LabeledSlider(title: "Curve control 2 Y", value: $configuration.scene.camera.customCurveControl2Y, range: 0 ... 1, suffix: "")
+                }
+                if configuration.scene.camera.animationModel != .spring
+                    && configuration.scene.camera.animationModel != .criticallyDampedSpring {
+                    LabeledSlider(title: "Pan smoothing", value: $configuration.scene.camera.panSmoothing, range: 0 ... 0.98, suffix: "")
+                    LabeledSlider(title: "Zoom smoothing", value: $configuration.scene.camera.zoomSmoothing, range: 0 ... 0.98, suffix: "")
+                }
+                LabeledSlider(title: "Dead zone", value: $configuration.scene.camera.deadZone, range: 0 ... 0.45, suffix: "")
+                Picker("Dead zone shape", selection: $configuration.scene.camera.deadZoneShape) {
+                    ForEach(DeadZoneShape.allCases) { shape in Text(shape.title).tag(shape) }
+                }
+                LabeledSlider(title: "Dead zone horizontal offset", value: $configuration.scene.camera.deadZoneOffsetX, range: -0.4 ... 0.4, suffix: "")
+                LabeledSlider(title: "Dead zone vertical offset", value: $configuration.scene.camera.deadZoneOffsetY, range: -0.4 ... 0.4, suffix: "")
+                LabeledSlider(title: "Hysteresis", value: $configuration.scene.camera.hysteresis, range: 0 ... 0.2, suffix: "")
+                LabeledSlider(title: "Movement debounce", value: $configuration.scene.camera.movementDebounce, range: 0 ... 0.5, suffix: " s")
+                LabeledSlider(title: "Look ahead", value: $configuration.scene.camera.lookAheadSeconds, range: 0 ... 0.5, suffix: " s")
+                LabeledSlider(title: "Maximum look ahead", value: $configuration.scene.camera.lookAheadLimit, range: 0 ... 0.35, suffix: "")
+                Picker("Long-distance transition", selection: $configuration.scene.camera.transitionStrategy) {
+                    ForEach(CameraTransitionStrategy.allCases) { strategy in
+                        Text(strategy.title).tag(strategy)
+                    }
+                }
+                .frame(maxWidth: 300)
+                if configuration.scene.camera.transitionStrategy != .smooth
+                    && configuration.scene.camera.transitionStrategy != .instant {
+                    LabeledSlider(title: "Transition duration", value: $configuration.scene.camera.transitionDuration, range: 0.2 ... 3, suffix: " s")
+                }
+                if configuration.scene.camera.transitionStrategy == .custom {
+                    LabeledSlider(title: "Custom midpoint zoom", value: $configuration.scene.camera.transitionMidpointZoom, range: 0.5 ... 1, suffix: "×")
+                }
+            }
+            SettingsCard(title: "Multi-monitor director", subtitle: "Choose a display or let the output follow your work across displays.") {
+                Picker("Captured display", selection: Binding(
+                    get: { model.sourceDisplayID },
+                    set: { displayID in
+                        guard let displayID else { return }
+                        Task { await model.switchCaptureDisplay(to: displayID) }
+                    }
+                )) {
+                    Text(model.isDisplayCaptureSource ? "Select a display" : "Choose a display source first")
+                        .tag(nil as CGDirectDisplayID?)
+                    ForEach(model.availableDisplays) { display in
+                        Text(display.name + (display.isMain ? " · Main" : ""))
+                            .tag(Optional(display.id))
+                    }
+                }
+                .controlSize(.large)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .contentShape(Rectangle())
+                .disabled(configuration.scene.capturesAllDisplays || !model.isDisplayCaptureSource || configuration.scene.sceneMode != .screen || !model.hasActiveStream || model.availableDisplays.isEmpty)
+                Picker("Switching behavior", selection: Binding(
+                    get: { configuration.scene.monitorSwitchingBehavior },
+                    set: { configuration.scene.monitorSwitchingBehavior = $0 }
+                )) {
+                    ForEach(MonitorSwitchingBehavior.allCases) { behavior in
+                        Text(behavior.title).tag(behavior)
+                    }
+                }
+                .controlSize(.large)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .contentShape(Rectangle())
+                .disabled(!model.isDisplayCaptureSource || configuration.scene.sceneMode != .screen)
+                Text(model.monitorSwitchStatus)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            SettingsCard(title: "Application rules", subtitle: "Use a different camera behavior for applications identified by Bundle ID.") {
+                HStack(spacing: 10) {
+                    Picker("Application", selection: $selectedApplicationRuleBundleIdentifier) {
+                        Text("Choose an application…").tag("")
+                        ForEach(applicationRuleChoices) { application in
+                            Text(application.applicationName).tag(application.bundleIdentifier ?? "")
+                        }
+                    }
+                    .frame(maxWidth: 360)
+                    Button("Add rule") {
+                        model.addApplicationCameraRule(bundleIdentifier: selectedApplicationRuleBundleIdentifier)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(selectedApplicationRuleBundleIdentifier.isEmpty || configuration.scene.applicationRules.contains(where: {
+                        $0.bundleIdentifier == selectedApplicationRuleBundleIdentifier
+                    }))
+                }
+                if configuration.scene.applicationRules.isEmpty {
+                    Text("Rules override the active profile only for the matching application. Unset values inherit the global camera settings.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                } else {
+                    ForEach(configuration.scene.applicationRules) { rule in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Toggle(isOn: applicationRuleBinding(rule.id, keyPath: \.isEnabled, fallback: true)) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rule.applicationName).font(.system(size: 12, weight: .medium))
+                                        Text(rule.bundleIdentifier).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Picker("Camera behavior", selection: applicationRuleBinding(rule.id, keyPath: \.mode, fallback: .inherit)) {
+                                    ForEach(ApplicationCameraRuleMode.allCases) { mode in
+                                        Text(mode.title).tag(mode)
+                                    }
+                                }
+                                .frame(maxWidth: 210)
+                                Button(role: .destructive) {
+                                    configuration.scene.applicationRules.removeAll { $0.id == rule.id }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Remove application rule")
+                            }
+                            Toggle("Override maximum zoom", isOn: Binding(
+                                get: { rule.maximumZoom != nil },
+                                set: { enabled in
+                                    updateApplicationRule(rule.id) { $0.maximumZoom = enabled ? configuration.scene.camera.maximumZoom : nil }
+                                }
+                            ))
+                            .font(.system(size: 11))
+                            if rule.maximumZoom != nil {
+                                LabeledSlider(title: "Maximum zoom", value: Binding(
+                                    get: { rule.maximumZoom ?? configuration.scene.camera.maximumZoom },
+                                    set: { value in updateApplicationRule(rule.id) { $0.maximumZoom = value } }
+                                ), range: configuration.scene.camera.minimumZoom ... 8, suffix: "×")
+                            }
+                            Toggle("Override fallback zoom", isOn: Binding(
+                                get: { rule.defaultZoom != nil },
+                                set: { enabled in
+                                    updateApplicationRule(rule.id) { $0.defaultZoom = enabled ? configuration.scene.camera.defaultZoom : nil }
+                                }
+                            ))
+                            .font(.system(size: 11))
+                            if rule.defaultZoom != nil {
+                                LabeledSlider(title: "Fallback zoom", value: Binding(
+                                    get: { rule.defaultZoom ?? configuration.scene.camera.defaultZoom },
+                                    set: { value in updateApplicationRule(rule.id) { $0.defaultZoom = value } }
+                                ), range: configuration.scene.camera.minimumZoom ... (rule.maximumZoom ?? configuration.scene.camera.maximumZoom), suffix: "×")
+                            }
+                            Toggle("Override window padding", isOn: Binding(
+                                get: { rule.windowPadding != nil },
+                                set: { enabled in
+                                    updateApplicationRule(rule.id) { $0.windowPadding = enabled ? configuration.scene.camera.windowPadding : nil }
+                                }
+                            ))
+                            .font(.system(size: 11))
+                            if rule.windowPadding != nil {
+                                LabeledSlider(title: "Window padding", value: Binding(
+                                    get: { rule.windowPadding ?? configuration.scene.camera.windowPadding },
+                                    set: { value in updateApplicationRule(rule.id) { $0.windowPadding = value } }
+                                ), range: 0 ... 0.5, suffix: "")
+                            }
+                            Divider().opacity(0.5)
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+
+    private var applicationRuleChoices: [WindowDescriptor] {
+        var seen = Set<String>()
+        return model.availableWindows.filter { window in
+            guard let bundleIdentifier = window.bundleIdentifier,
+                  bundleIdentifier != Bundle.main.bundleIdentifier else { return false }
+            return seen.insert(bundleIdentifier).inserted
+        }
+    }
+
+    private func applicationRuleBinding<Value>(
+        _ id: UUID,
+        keyPath: WritableKeyPath<ApplicationCameraRule, Value>,
+        fallback: Value
+    ) -> Binding<Value> {
+        Binding(
+            get: { configuration.scene.applicationRules.first(where: { $0.id == id })?[keyPath: keyPath] ?? fallback },
+            set: { value in updateApplicationRule(id) { $0[keyPath: keyPath] = value } }
+        )
+    }
+
+    private func updateApplicationRule(_ id: UUID, mutate: (inout ApplicationCameraRule) -> Void) {
+        var rules = configuration.scene.applicationRules
+        guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&rules[index])
+        configuration.scene.applicationRules = rules
+    }
+
+    private var appearanceControls: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Background", subtitle: "The background fills empty space around the composed scene.") {
+                HStack(spacing: 10) {
+                    Button {
+                        chooseBackgroundImage()
+                    } label: {
+                        Label("Choose photo, GIF, or video…", systemImage: "photo.on.rectangle.angled")
+                    }
+                    .buttonStyle(.bordered)
+                    if configuration.scene.backgroundImageBookmark != nil {
+                        Label("Custom background", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.labGreen)
+                        Button("Remove") {
+                            configuration.scene.backgroundImageBookmark = nil
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                Button {
+                    configuration.scene.backgroundImageBookmark = nil
+                    configuration.scene.backgroundColor = RGBAColor(
+                        red: 0.055, green: 0.13, blue: 0.42, alpha: 1
+                    )
+                    configuration.scene.backgroundGradient = .screenMotion
+                } label: {
+                    Label("Restore Screen Motion background", systemImage: "arrow.counterclockwise")
+                }
+                .buttonStyle(.bordered)
+                Toggle("Gradient background", isOn: Binding(
+                    get: { configuration.scene.backgroundGradient != nil },
+                    set: { enabled in
+                        configuration.scene.backgroundGradient = enabled ? .screenMotion : nil
+                    }
+                ))
+                HStack(spacing: 10) {
+                    backgroundSwatch("Graphite", color: .graphite)
+                    backgroundSwatch("Ink", color: RGBAColor(red: 0.018, green: 0.023, blue: 0.04, alpha: 1))
+                    backgroundSwatch("Slate", color: RGBAColor(red: 0.16, green: 0.19, blue: 0.24, alpha: 1))
+                    backgroundSwatch("Warm", color: RGBAColor(red: 0.25, green: 0.19, blue: 0.16, alpha: 1))
+                }
+                if configuration.scene.backgroundGradient != nil {
+                    Toggle("Animate blue, violet, and lilac background", isOn: Binding(
+                        get: { configuration.scene.backgroundGradient?.animationEnabled ?? true },
+                        set: { enabled in
+                            guard var gradient = configuration.scene.backgroundGradient else { return }
+                            gradient.animationEnabled = enabled
+                            configuration.scene.backgroundGradient = gradient
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    LabeledSlider(title: "Gradient angle", value: Binding(
+                        get: { configuration.scene.backgroundGradient?.angleDegrees ?? 135 },
+                        set: { angle in
+                            guard var gradient = configuration.scene.backgroundGradient else { return }
+                            gradient.angleDegrees = angle
+                            configuration.scene.backgroundGradient = gradient
+                        }
+                    ), range: 0 ... 360, suffix: "°")
+                    HStack(spacing: 10) {
+                        backgroundGradientSwatch("Ink", color: RGBAColor(red: 0.018, green: 0.023, blue: 0.04, alpha: 1))
+                        backgroundGradientSwatch("Slate", color: RGBAColor(red: 0.16, green: 0.19, blue: 0.24, alpha: 1))
+                        backgroundGradientSwatch("Violet", color: RGBAColor(red: 0.20, green: 0.11, blue: 0.36, alpha: 1))
+                        backgroundGradientSwatch("Warm", color: RGBAColor(red: 0.25, green: 0.19, blue: 0.16, alpha: 1))
+                    }
+                }
+                if configuration.scene.sceneMode == .selectedWindowOnBackground {
+                    LabeledSlider(title: "Window scale", value: Binding(
+                        get: { configuration.scene.windowCompositionScale },
+                        set: { configuration.scene.windowCompositionScale = $0 }
+                    ), range: 0.25 ... 4, suffix: "×")
+                    LabeledSlider(title: "Horizontal placement", value: Binding(
+                        get: { configuration.scene.windowCompositionPositionX },
+                        set: { configuration.scene.windowCompositionPositionX = $0 }
+                    ), range: 0 ... 1, suffix: "%", multiplier: 100)
+                    LabeledSlider(title: "Vertical placement", value: Binding(
+                        get: { configuration.scene.windowCompositionPositionY },
+                        set: { configuration.scene.windowCompositionPositionY = $0 }
+                    ), range: 0 ... 1, suffix: "%", multiplier: 100)
+                    LabeledSlider(title: "Window margin", value: Binding(
+                        get: { configuration.scene.windowCompositionPadding },
+                        set: { configuration.scene.windowCompositionPadding = $0 }
+                    ), range: 0 ... 0.4, suffix: "%", multiplier: 100)
+                    LabeledSlider(title: "Window opacity", value: Binding(
+                        get: { configuration.scene.windowOpacity },
+                        set: { configuration.scene.windowOpacity = $0 }
+                    ), range: 0 ... 1, suffix: "%", multiplier: 100)
+                }
+                if configuration.scene.sceneMode == .screen {
+                    Toggle("Highlight active window", isOn: Binding(
+                        get: { configuration.scene.highlightsActiveWindow },
+                        set: { configuration.scene.highlightsActiveWindow = $0 }
+                    ))
+                }
+                LabeledSlider(title: "Window corner radius", value: $configuration.scene.windowCornerRadius, range: 0 ... 48, suffix: " px")
+                LabeledSlider(title: "Window shadow", value: $configuration.scene.windowShadowRadius, range: 0 ... 64, suffix: " px")
+                LabeledSlider(title: "Border", value: $configuration.scene.windowBorderWidth, range: 0 ... 8, suffix: " px")
+            }
+            SettingsCard(title: "Cursor", subtitle: "Choose native capture or a GPU rendered virtual cursor, then tune motion and click effects.") {
+                Picker("Display mode", selection: cursorBinding(\.mode)) {
+                    ForEach(CursorDisplayMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                if cursorSettings.mode == .custom {
+                    Picker("Style", selection: cursorBinding(\.style)) {
+                        ForEach(CustomCursorStyle.allCases) { style in Text(style.title).tag(style) }
+                    }
+                    if cursorSettings.style == .image {
+                        Button(cursorSettings.imageBookmark == nil ? "Choose cursor image…" : "Replace cursor image…") {
+                            chooseCursorImage()
+                        }
+                        if cursorSettings.imageBookmark != nil {
+                            Button("Clear cursor image", role: .destructive) {
+                                var settings = configuration.scene.cursor
+                                settings.imageBookmark = nil
+                                configuration.scene.cursorConfiguration = settings
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                if cursorSettings.mode == .custom || cursorSettings.mode == .smooth {
+                    LabeledSlider(title: "Size", value: cursorBinding(\.size), range: 0.5 ... 3, suffix: "×")
+                    LabeledSlider(title: "Smoothing", value: cursorBinding(\.smoothing), range: 0 ... 0.97, suffix: "")
+                    LabeledSlider(title: "Responsiveness", value: cursorBinding(\.responsiveness), range: 0.05 ... 1, suffix: "")
+                    ColorPicker("Cursor color", selection: cursorColorBinding(\.color))
+                    Toggle("Cursor shadow", isOn: cursorBinding(\.shadowEnabled))
+                    Toggle("Cursor highlight", isOn: cursorBinding(\.highlightEnabled))
+                }
+                Divider()
+                Text("CLICK EFFECTS")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(0.8)
+                    .foregroundStyle(.secondary)
+                Toggle("Click ring", isOn: cursorBinding(\.clickRingEnabled))
+                Toggle("Ripple effect", isOn: cursorBinding(\.rippleEnabled))
+                Toggle("Scale virtual cursor on click", isOn: cursorBinding(\.scaleOnClickEnabled))
+                Toggle("Click highlight", isOn: cursorBinding(\.clickHighlightEnabled))
+                Toggle("Emphasize double click", isOn: cursorBinding(\.doubleClickEnabled))
+                Toggle("Emphasize right click", isOn: cursorBinding(\.rightClickEnabled))
+                LabeledSlider(title: "Effect duration", value: cursorBinding(\.clickDuration), range: 0.15 ... 2, suffix: " s")
+                LabeledSlider(title: "Effect radius", value: cursorBinding(\.clickRadius), range: 12 ... 120, suffix: " px")
+                ColorPicker("Effect color", selection: cursorColorBinding(\.clickColor))
+                if !model.clickMonitoringActive {
+                    if model.inputMonitoringPermissionGranted {
+                        Label(
+                            model.isCapturing
+                                ? "Input Monitoring is allowed, but macOS did not start the click listener."
+                                : "Input Monitoring is allowed. Click monitoring starts only while capture is active.",
+                            systemImage: model.isCapturing ? "exclamationmark.triangle" : "checkmark.circle"
+                        )
+                            .font(.system(size: 11))
+                            .foregroundStyle(model.isCapturing ? Color.labOrange : Color.labGreen)
+                    } else if cursorSettings.hasClickEffect {
+                        Button("Enable click effects…") { model.requestClickEffectsPermission() }
+                            .buttonStyle(.bordered)
+                        Text("macOS will ask for Input Monitoring so the app can detect mouse clicks. Click positions stay local and are never logged.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Enable at least one click effect above to request Input Monitoring.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Label("Click listener active", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.labGreen)
+                }
+            }
+        }
+    }
+
+    private var outputControls: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Live output", subtitle: "Publish the processed GPU frame to other local Syphon compatible apps.") {
+                Toggle("Publish to Syphon", isOn: Binding(
+                    get: { model.isSyphonPublishingRequested },
+                    set: { model.setSyphonPublishing($0) }
+                ))
+                .toggleStyle(.switch)
+                Toggle("Start publishing when Screen Motion Lab opens", isOn: Binding(
+                    get: { model.automaticallyPublishSyphon },
+                    set: { model.setAutomaticallyPublishSyphon($0) }
+                ))
+                .toggleStyle(.checkbox)
+                if model.isSyphonRecoveryInProgress {
+                    Label("Recovering Syphon output…", systemImage: "arrow.trianglehead.2.clockwise.rotate.90")
+                        .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                } else if model.isSyphonPublishingRequested && !model.isSyphonPublishing {
+                    HStack {
+                        Label("Syphon did not start.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                        Spacer()
+                        Button("Retry") { model.restartSyphonPublishing() }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                if model.isSyphonPublishing {
+                    Label(
+                        model.syphonClientConnected ? "An application is connected to the Syphon server." : "Server is active and waiting for a Syphon client.",
+                        systemImage: model.syphonClientConnected ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right"
+                    )
+                        .font(.system(size: 12))
+                        .foregroundStyle(model.syphonClientConnected ? Color.labGreen : Color.secondary)
+                    Text("In OBS, add a Syphon Client source and choose Screen Motion Lab.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+            }
+            SettingsCard(title: "Audio to OBS", subtitle: "Syphon carries video; computer sound reaches OBS through a separate local audio input.") {
+                Toggle("Send computer audio to OBS", isOn: Binding(
+                    get: { model.outputsSystemAudioToOBS },
+                    set: { model.setOBSSystemAudioOutputEnabled($0) }
+                ))
+                .toggleStyle(.checkbox)
+                Text(model.outputsSystemAudioToOBS
+                     ? (obsClient.isConnected ? obsSystemAudioBridge.status : "Audio is enabled. Connect OBS WebSocket to attach it to the selected scene.")
+                     : "Audio output is off. The Audio section is unavailable.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            SettingsCard(title: "Video output", subtitle: "Capture resolution and cadence update while streaming.") {
+                HStack(spacing: 8) {
+                    outputPreset("720p", width: 1280, height: 720)
+                    outputPreset("1080p", width: 1920, height: 1080)
+                    outputPreset("1440p", width: 2560, height: 1440)
+                    outputPreset("4K", width: 3840, height: 2160)
+                }
+                Picker("Frame rate", selection: $configuration.scene.outputFramesPerSecond) {
+                    ForEach([24, 25, 30, 50, 60, 120], id: \.self) { fps in Text("\(fps) FPS").tag(fps) }
+                }
+                .frame(maxWidth: 220)
+                Picker("Recording codec", selection: $configuration.scene.outputCodec) {
+                    ForEach(OutputVideoCodec.allCases) { codec in
+                        Text(codec.title).tag(codec)
+                            .disabled(configuration.scene.activeOutputColorSpace.isHDR && codec != .hevc)
+                    }
+                }
+                .frame(maxWidth: 220)
+                Picker("Color space", selection: Binding(
+                    get: { configuration.scene.activeOutputColorSpace },
+                    set: { colorSpace in
+                        configuration.scene.outputColorSpace = colorSpace.rawValue
+                        if colorSpace.isHDR { configuration.scene.outputCodec = .hevc }
+                    }
+                )) {
+                    ForEach(OutputColorSpace.allCases) { colorSpace in
+                        Text(colorSpace.title).tag(colorSpace)
+                    }
+                }
+                .frame(maxWidth: 260)
+                if configuration.scene.activeOutputColorSpace.isHDR {
+                    Text("Capture and preview use Display P3 with PQ transfer. Recordings use HEVC Main 10 with P3-D65 primaries and PQ transfer; the virtual camera and Syphon convert to SDR for broad compatibility.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if configuration.scene.activeOutputColorSpace == .displayP3 {
+                    Text("Display P3 is preserved in recordings and preview. Syphon converts the frame to sRGB because its shared surface uses 8-bit BGRA.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Toggle("Include system audio in recordings", isOn: $configuration.scene.capturesSystemAudio)
+                Toggle("Include microphone in recordings", isOn: $configuration.scene.capturesMicrophone)
+                if configuration.scene.capturesMicrophone {
+                    HStack(spacing: 10) {
+                        Picker("Microphone", selection: $configuration.scene.microphoneDeviceID) {
+                            Text("System default").tag(nil as String?)
+                            ForEach(model.availableMicrophones) { microphone in
+                                Text(microphone.name).tag(Optional(microphone.id))
+                            }
+                        }
+                        .frame(maxWidth: 360)
+                        Button {
+                            model.refreshAudioInputs()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .help("Refresh audio input devices")
+                    }
+                    Text("Microphone audio is written as a separate synchronized track.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                if let audioRouteStatus = model.audioRouteStatus {
+                    Label(audioRouteStatus, systemImage: "waveform")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.labOrange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(model.isRecording)
+            SettingsCard(title: "Destinations", subtitle: "The same rendered frame feeds each enabled destination.") {
+                HStack {
+                    Label(model.isRecording ? "Recording video" : "Record processed output", systemImage: "record.circle")
+                    Spacer()
+                    if model.isRecording {
+                        Button("Stop recording") { Task { await model.stopRecording() } }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color.labRed)
+                    } else {
+                        Button("Start recording…") { model.startRecording() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color.labBlue)
+                            .disabled(!model.isCapturing)
+                    }
+                }
+                LabeledContent("Recorder", value: model.recordingStatus.title)
+                if let url = model.lastRecordingURL {
+                    Label(url.lastPathComponent, systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 12)).foregroundStyle(Color.labGreen)
+                }
+                Text("Recording consumes the same composited GPU frames shown in the preview.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var audioControls: some View {
+        VStack(spacing: 14) {
+            if !model.outputsSystemAudioToOBS {
+                Label("Turn on computer audio in Output to unlock these controls.", systemImage: "speaker.slash")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            SettingsCard(title: "Computer audio", subtitle: "System and application playback is mixed into a separate OBS audio input next to the Syphon video source.") {
+                HStack {
+                    Label(
+                        obsSystemAudioBridge.isActive
+                            ? (obsClient.isConnected ? "Managed OBS audio is ready" : "Local audio device is ready")
+                            : "Local audio device is stopped",
+                        systemImage: obsSystemAudioBridge.isActive ? "waveform.circle.fill" : "waveform.circle"
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(obsSystemAudioBridge.isActive ? Color.labGreen : Color.secondary)
+                    Spacer()
+                    Button(obsSystemAudioBridge.isActive ? "Refresh audio" : "Start audio device") {
+                        Task { await model.configureSystemAudioForOBS() }
+                    }
+                    .buttonStyle(.bordered)
+                    if !obsSystemAudioBridge.isActive {
+                        Button("Restart after granting access") { model.restartApplicationToApplyPermission() }
+                            .buttonStyle(.bordered)
+                    }
+                    Button("Connection settings") { selection = .integrations }
+                        .buttonStyle(.bordered)
+                }
+                Text(obsSystemAudioBridge.status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                if let error = obsClient.lastError, !obsClient.isConnected {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.labOrange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !obsClient.isConnected {
+                    Text("Without WebSocket: in OBS add Audio Input Capture, choose Screen Motion Lab System Audio, and adjust its mixer fader there. Syphon carries video only.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(obsClient.isPreparingLocalOBS ? "Setting up OBS…" : "Enable full OBS controls from this app") {
+                        showEnableLocalOBSConfirmation = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(obsClient.isPreparingLocalOBS)
+                    if let message = obsClient.localOBSSetupMessage {
+                        Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                }
+                Divider()
+                HStack(spacing: 14) {
+                    Text("Output volume")
+                        .font(.system(size: 12, weight: .medium))
+                    Slider(value: Binding(
+                        get: { Double(model.obsSystemAudioVolumePercent) },
+                        set: { model.setOBSSystemAudioVolumePercent(Int($0.rounded())) }
+                    ), in: 0...200, step: 1)
+                    Text("\(model.obsSystemAudioVolumePercent)%")
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 48, alignment: .trailing)
+                    Button("Reset") { model.setOBSSystemAudioVolumePercent(100) }
+                        .buttonStyle(.bordered)
+                }
+                .disabled(!obsClient.isConnected)
+                .opacity(obsClient.isConnected ? 1 : 0.42)
+                Text(obsClient.isConnected
+                     ? "Changes the Screen Motion Lab System Audio source in OBS, without changing Mac speaker volume."
+                     : "This volume control and the live signal meter become available with the managed OBS connection. In direct mode, use the OBS mixer.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                obsAudioLevelMeter(
+                    obsClient.isConnected ? obsClient.systemAudioLevelDB : obsSystemAudioBridge.systemAudioLevelDB,
+                    connected: obsSystemAudioBridge.isActive
+                )
+            }
+            SettingsCard(title: "Microphone", subtitle: "A separate OBS audio source with its own volume and channel routing.") {
+                Toggle("Add microphone automatically to OBS", isOn: Binding(
+                    get: { obsSystemAudioBridge.includesMicrophone },
+                    set: { enabled in Task { await model.setOBSIncludesMicrophone(enabled) } }
+                ))
+                .toggleStyle(.switch)
+                .disabled(!obsClient.isConnected)
+                if obsSystemAudioBridge.includesMicrophone {
+                    Picker("Microphone input", selection: Binding(
+                        get: { configuration.scene.microphoneDeviceID ?? "default" },
+                        set: { configuration.scene.microphoneDeviceID = $0 == "default" ? nil : $0 }
+                    )) {
+                        Text("System default").tag("default")
+                        ForEach(model.availableMicrophones) { microphone in
+                            Text(microphone.name).tag(microphone.id)
+                        }
+                    }
+                    .frame(maxWidth: 340)
+                    .disabled(!obsClient.isConnected)
+                }
+                Picker("Microphone", selection: Binding(
+                    get: { model.obsMicrophoneChannelMode },
+                    set: { model.setOBSMicrophoneChannelMode($0) }
+                )) {
+                    ForEach(OBSMicrophoneChannelMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .frame(maxWidth: 340)
+                .disabled(!obsSystemAudioBridge.includesMicrophone || !obsClient.isConnected)
+                .opacity(obsSystemAudioBridge.includesMicrophone && obsClient.isConnected ? 1 : 0.42)
+                Text("If your microphone is heard in only one ear, select the channel carrying your voice. Mono sends that channel to both left and right.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 14) {
+                    Text("Microphone volume")
+                        .font(.system(size: 12, weight: .medium))
+                    Slider(value: Binding(
+                        get: { Double(model.obsMicrophoneVolumePercent) },
+                        set: { model.setOBSMicrophoneVolumePercent(Int($0.rounded())) }
+                    ), in: 0...200, step: 1)
+                    Text("\(model.obsMicrophoneVolumePercent)%")
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 48, alignment: .trailing)
+                    Button("Reset") { model.setOBSMicrophoneVolumePercent(100) }
+                        .buttonStyle(.bordered)
+                }
+                .disabled(!obsSystemAudioBridge.includesMicrophone || !obsClient.isConnected)
+                .opacity(obsSystemAudioBridge.includesMicrophone && obsClient.isConnected ? 1 : 0.42)
+                obsAudioLevelMeter(obsClient.microphoneLevelDB, connected: obsClient.isConnected && obsSystemAudioBridge.isActive && obsSystemAudioBridge.includesMicrophone)
+                Text(obsClient.isConnected
+                     ? "The microphone is a separate OBS source. macOS may request microphone access."
+                     : "In direct mode, add your microphone as another Audio Input Capture in OBS. To fix sound in one ear, use OBS Audio Mixer → Advanced Audio Properties → Downmix to Mono. Its volume is adjusted in OBS.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .disabled(!model.outputsSystemAudioToOBS)
+            .opacity(model.outputsSystemAudioToOBS ? 1 : 0.42)
+        }
+    }
+
+    private func obsAudioLevelMeter(_ decibels: Double, connected: Bool) -> some View {
+        let fraction = connected ? max(0, min(1, (decibels + 60) / 60)) : 0
+        return HStack(spacing: 10) {
+            Text("Signal")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 48, alignment: .leading)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.labSeparator)
+                    Capsule()
+                        .fill(LinearGradient(colors: [Color.labGreen, Color.labOrange, Color.labRed], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: geometry.size.width * fraction)
+                }
+            }
+            .frame(height: 9)
+            Text(connected ? String(format: "%.0f dB", decibels) : "— dB")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .trailing)
+        }
+        .accessibilityLabel(connected ? "Audio signal \(Int(decibels.rounded())) decibels" : "Audio signal unavailable")
+    }
+
+    private var integrationsPanel: some View {
+        let obs = obsClient
+        let installedOBS = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.obsproject.obs-studio")
+        return VStack(spacing: 14) {
+            SettingsCard(title: "OBS Studio", subtitle: "Connect through OBS WebSocket to verify compatibility, inspect scenes and control scene items on demand.") {
+                HStack(spacing: 10) {
+                    Circle().fill(obs.isConnected ? Color.labGreen : Color.labMuted).frame(width: 8, height: 8)
+                    Text(obs.status).font(.system(size: 12, weight: .medium))
+                    if let version = obs.obsVersion {
+                        Text("OBS \(version)").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let installedOBS {
+                        Button("Open OBS Studio") {
+                            NSWorkspace.shared.open(installedOBS)
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Label("OBS Studio not found", systemImage: "questionmark.circle")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                }
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
+                    GridRow {
+                        Text("Host").foregroundStyle(.secondary)
+                        TextField("127.0.0.1", text: $obsClient.host)
+                            .textFieldStyle(.roundedBorder)
+                        Text("Port").foregroundStyle(.secondary)
+                        TextField("4455", value: $obsClient.port, format: .number)
+                            .textFieldStyle(.roundedBorder).frame(width: 90)
+                    }
+                    GridRow {
+                        Toggle("Use secure WebSocket (WSS)", isOn: $obsClient.usesTLS)
+                            .gridCellColumns(4)
+                    }
+                    GridRow {
+                        Toggle("Reconnect automatically after connection loss", isOn: $obsClient.automaticallyReconnects)
+                            .gridCellColumns(4)
+                    }
+                    GridRow {
+                        Text("Automatic retries use an increasing delay up to 30 seconds. Disconnect stops retries immediately.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                            .gridCellColumns(4)
+                    }
+                    GridRow {
+                        Text("Password").foregroundStyle(.secondary)
+                        SecureField("OBS WebSocket password", text: $obsPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .gridCellColumns(3)
+                    }
+                }
+                Text("The password is saved in macOS Keychain. OBS WebSocket should be enabled in Tools → WebSocket Server Settings (OBS 28 or later includes it). Use WSS when connecting over an untrusted network.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                HStack {
+                    if obs.isConnected {
+                        Button("Disconnect") { obs.disconnect() }
+                            .buttonStyle(.bordered)
+                        Button("Refresh scenes") { Task { try? await obs.refreshScenes() } }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Button("Connect and check") { Task { await obs.connect(password: obsPassword) } }
+                            .buttonStyle(.borderedProminent).tint(Color.labBlue)
+                    }
+                    Spacer()
+                    if let error = obs.lastError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if obs.isConnected { Divider() }
+                HStack {
+                    Label("Computer audio is configured in Audio", systemImage: "speaker.wave.2")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Open Audio") { selection = .audio }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.outputsSystemAudioToOBS)
+                }
+                if obs.isConnected {
+                    Divider()
+                    if obs.scenes.isEmpty {
+                        Text("OBS has no scenes available.").font(.system(size: 12)).foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: 10) {
+                            Picker("Inspect scene", selection: Binding(
+                                get: { obs.selectedScene ?? obs.scenes.first?.name ?? "" },
+                                set: { value in Task { await obs.selectScene(value) } }
+                            )) {
+                                ForEach(obs.scenes) { scene in Text(scene.name).tag(scene.name) }
+                            }
+                            .frame(maxWidth: 300)
+                            Button("Make program scene") {
+                                if let selected = obs.selectedScene { Task { await obs.switchProgramScene(selected) } }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(obs.selectedScene == obs.currentProgramScene)
+                            Text("Program: \(obs.currentProgramScene ?? "—")")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        if obs.sceneItems.isEmpty {
+                            Text("This scene has no sources.").font(.system(size: 12)).foregroundStyle(.secondary)
+                        } else {
+                            ForEach(obs.sceneItems) { item in
+                                Toggle(isOn: Binding(
+                                    get: { item.isEnabled },
+                                    set: { enabled in Task { await obs.setSceneItem(item, enabled: enabled) } }
+                                )) {
+                                    Label(item.sourceName, systemImage: "rectangle.on.rectangle")
+                                        .font(.system(size: 12))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SettingsCard(title: "Syphon output", subtitle: "Screen Motion Lab publishes the processed image as a local Syphon server.") {
+                Label(
+                    model.isSyphonPublishing ? "Server is active" : (model.isSyphonRecoveryInProgress ? "Recovering Syphon server…" : "Server is stopped"),
+                    systemImage: model.isSyphonPublishing ? "checkmark.circle.fill" : (model.isSyphonRecoveryInProgress ? "arrow.trianglehead.2.clockwise.rotate.90" : "circle")
+                )
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(model.isSyphonPublishing ? Color.labGreen : (model.isSyphonRecoveryInProgress ? Color.labOrange : Color.secondary))
+                if model.isSyphonPublishing {
+                    Label(model.syphonClientConnected ? "Connected client detected" : "No client connected", systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 11)).foregroundStyle(model.syphonClientConnected ? Color.labGreen : Color.secondary)
+                }
+                Toggle("Publish processed frames", isOn: Binding(
+                    get: { model.isSyphonPublishingRequested },
+                    set: { model.setSyphonPublishing($0) }
+                ))
+                .toggleStyle(.switch)
+                Toggle("Start publishing when Screen Motion Lab opens", isOn: Binding(
+                    get: { model.automaticallyPublishSyphon },
+                    set: { model.setAutomaticallyPublishSyphon($0) }
+                ))
+                .toggleStyle(.checkbox)
+                HStack {
+                    Text("Use this after changing OBS or Syphon source configuration.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Restart server") { model.restartSyphonPublishing() }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.isSyphonPublishingRequested)
+                }
+                Text("In OBS, add a Syphon Client source and choose Screen Motion Lab. The first-time source is configured in OBS; later sessions can reuse it.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            SettingsCard(title: "Virtual camera", subtitle: "Expose the processed Screen Motion Lab output as a macOS camera for conferencing and streaming apps.") {
+                Toggle("Use OBS Virtual Camera (local)", isOn: Binding(
+                    get: { model.isOBSVirtualCameraPublishing || model.isOBSVirtualCameraStarting },
+                    set: { model.setOBSVirtualCameraPublishing($0) }
+                ))
+                .disabled((!model.isOBSVirtualCameraPublishing && !model.isOBSVirtualCameraStarting)
+                    && (!model.isCapturing || !model.obsWebSocketClient.isConnected))
+                if model.isOBSVirtualCameraStarting {
+                    Label("Connecting the processed Syphon output to OBS Virtual Camera…", systemImage: "arrow.trianglehead.2.clockwise.rotate.90")
+                        .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                } else if model.isOBSVirtualCameraPublishing {
+                    Label("OBS Virtual Camera is controlled through its WebSocket connection.", systemImage: "video.fill")
+                        .font(.system(size: 11)).foregroundStyle(Color.labGreen)
+                }
+                Text("For a clean camera feed, configure OBS Virtual Camera to output the Screen Motion Lab Syphon source or a scene containing only that source. OBS stays responsible for its camera device; this local route does not require activating Screen Motion Lab’s system extension.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                if cameraExtension.isLocalPersonalBuild {
+                    Label("The native Screen Motion Lab camera extension needs an Apple Developer Team. Use OBS Virtual Camera above for this personal build.", systemImage: "info.circle")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Label(
+                        model.isVirtualCameraPublishing
+                            ? "Processed frames are being published"
+                            : (model.isVirtualCameraRecoveryInProgress ? "Recovering virtual camera…" : cameraExtension.status),
+                        systemImage: model.isVirtualCameraPublishing
+                            ? "video.fill"
+                            : (model.isVirtualCameraRecoveryInProgress ? "arrow.trianglehead.2.clockwise.rotate.90" : "camera.macro")
+                    )
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(model.isVirtualCameraPublishing ? Color.labGreen : (model.isVirtualCameraRecoveryInProgress ? Color.labOrange : Color.secondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if cameraExtension.needsUserApproval {
+                        Label("Approve the extension in System Settings → General → Login Items & Extensions.", systemImage: "gearshape.2")
+                            .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                    }
+                    if !cameraExtension.isInstalledInApplications {
+                        Label("Move Screen Motion Lab to /Applications and relaunch before installing the camera extension.", systemImage: "folder.badge.gearshape")
+                            .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack {
+                        Button(cameraExtension.isRequesting ? "Working…" : "Install or activate camera") {
+                            cameraExtension.activate()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(cameraExtension.isRequesting || !cameraExtension.isInstalledInApplications)
+                        Spacer()
+                        if cameraExtension.isActivated {
+                            Button("Remove camera") { cameraExtension.deactivate() }
+                                .buttonStyle(.bordered)
+                                .disabled(cameraExtension.isRequesting || model.isVirtualCameraPublishing)
+                        }
+                    }
+                    Toggle("Publish processed frames to the virtual camera", isOn: Binding(
+                        get: { model.isVirtualCameraPublishingRequested },
+                        set: { model.setVirtualCameraPublishing($0) }
+                    ))
+                    .disabled(!cameraExtension.isActivated || (!model.isVirtualCameraPublishingRequested && !model.isCapturing))
+                    Text("Camera apps will list Screen Motion Lab Camera after macOS approves the system extension. The current camera input accepts 1920 × 1080 at up to 60 fps.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var privacyPanel: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Screen capture access", subtitle: "The macOS sharing picker grants access to the source you choose.") {
+                HStack(spacing: 10) {
+                    Image(systemName: model.screenCapturePermissionGranted ? "checkmark.circle.fill" : "info.circle")
+                        .foregroundStyle(model.screenCapturePermissionGranted ? Color.labGreen : Color.labBlue)
+                    Text(model.screenCapturePermissionGranted
+                         ? "Capture access is available."
+                         : "Choose a source with the macOS picker to begin capture.")
+                        .font(.system(size: 12))
+                    Spacer()
+                    if model.fullScreenRecordingPermissionGranted {
+                        Button("Recheck") { model.refreshScreenCapturePermission() }
+                            .buttonStyle(.bordered)
+                    } else if model.screenCapturePermissionRestartNeeded {
+                        Button("Open Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Grant full access…") { model.requestScreenCapturePermission() }
+                            .buttonStyle(.bordered)
+                    }
+                    if !model.fullScreenRecordingPermissionGranted {
+                        Button("Restart app") { model.restartApplicationToApplyPermission() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    Button("Choose source") { model.chooseSource() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.isCapturing)
+                }
+                if !model.fullScreenRecordingPermissionGranted {
+                    Text(model.screenCapturePermissionRestartNeeded
+                         ? "After changing Screen & System Audio Recording in macOS Settings, restart this app once to apply the new access. Closing its window leaves the process running in the menu bar."
+                         : "Full access is optional for a single source chosen in the system picker. It can be needed for all-monitor capture and automatic source restoration.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            SettingsCard(title: "Safe output", subtitle: "If a private window mask becomes unavailable, hide output rather than reveal the source.") {
+                Toggle("Hide output when the source stops", isOn: $configuration.scene.hideOutputWhenSourceEnds)
+                Toggle("Exclude Screen Motion Lab windows from capture", isOn: $configuration.scene.excludeOwnWindows)
+                Text("Selected windows and privacy masks are managed alongside the active source.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                windowMaskList
+            }
+        }
+    }
+
+    private var diagnosticsPanel: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Local event log", subtitle: "The log is kept in memory, capped at 300 entries, and never contains captured frames or window titles.") {
+                HStack {
+                    Text("\(model.diagnosticEntries.count) recent events")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Clear") { model.clearDiagnostics() }
+                        .buttonStyle(.bordered)
+                        .disabled(model.diagnosticEntries.isEmpty)
+                    Button("Export JSON…", action: exportDiagnostics)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.diagnosticEntries.isEmpty)
+                }
+                if model.diagnosticEntries.isEmpty {
+                    ContentUnavailableView("No events yet", systemImage: "waveform.path.ecg", description: Text("Capture, permission, sleep, recovery and output events will appear here."))
+                        .frame(maxWidth: .infinity, minHeight: 150)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(model.diagnosticEntries.reversed()) { entry in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                        Text(entry.event)
+                                            .font(.system(size: 12, weight: .medium))
+                                        Spacer()
+                                        Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    if let details = entry.details {
+                                        Text(details)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .padding(.vertical, 9)
+                                if entry.id != model.diagnosticEntries.first?.id {
+                                    Divider().opacity(0.45)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 430)
+                }
+            }
+        }
+    }
+
+    private func exportDiagnostics() {
+        let panel = NSSavePanel()
+        panel.title = "Export Screen Motion Lab Diagnostics"
+        panel.nameFieldStringValue = "Screen Motion Lab Diagnostics.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                try encoder.encode(model.diagnosticEntries).write(to: url, options: .atomic)
+            } catch {
+                profileError = "Could not export diagnostics: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private var performancePanel: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 12) {
+                MetricCard(title: "CAPTURE FPS", value: "\(model.frameRate)", symbol: "waveform.path", accent: .labBlue)
+                MetricCard(title: "SOURCE SIZE", value: model.sourceSize, symbol: "rectangle.expand.vertical", accent: .labViolet)
+                MetricCard(title: "QUEUE", value: "Latest frame", symbol: "arrow.trianglehead.2.clockwise.rotate.90", accent: .labGreen)
+            }
+            HStack(spacing: 12) {
+                MetricCard(title: "OUTPUT FPS", value: "\(model.outputFrameRate)", symbol: "display", accent: .labBlue)
+                MetricCard(title: "RENDER SKIPS", value: "\(model.droppedRenderFrames)", symbol: "arrow.down.to.line", accent: .labOrange)
+                MetricCard(title: "FRAME LATENCY", value: model.frameLatencyMilliseconds.map { String(format: "%.1f ms", $0) } ?? "—", symbol: "timer", accent: .labViolet)
+                MetricCard(title: "APP CPU", value: String(format: "%.1f%%", model.processCPUPercent), symbol: "cpu", accent: .labOrange)
+                MetricCard(title: "APP MEMORY", value: String(format: "%.0f MB", model.processMemoryMegabytes), symbol: "memorychip", accent: .labGreen)
+            }
+            SettingsCard(title: "Quality and thermal behavior", subtitle: "Rendering uses bounded queues and reuses GPU resources.") {
+                Picker("Performance profile", selection: $configuration.scene.performanceProfile) {
+                    ForEach(RenderPerformanceProfile.allCases) { profile in
+                        Text(profile.title).tag(profile)
+                    }
+                }
+                .frame(maxWidth: 220)
+                Picker("Maximum capture dimension", selection: $configuration.scene.captureResolutionLimit) {
+                    ForEach(CaptureResolutionLimit.allCases) { limit in
+                        Text(limit.title).tag(limit)
+                    }
+                }
+                .frame(maxWidth: 260)
+                Text("Lower limits reduce capture bandwidth and memory use on high-resolution displays. The output resolution is configured separately.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Picker("Preview frame rate", selection: $configuration.scene.previewFrameRate) {
+                    ForEach([15, 24, 30, 60, 120], id: \.self) { rate in
+                        Text("\(rate) FPS").tag(rate)
+                    }
+                }
+                .frame(maxWidth: 220)
+                Picker("Preview quality", selection: $configuration.scene.previewQuality) {
+                    ForEach(PreviewQuality.allCases) { quality in
+                        Text(quality.title).tag(quality)
+                    }
+                }
+                .frame(maxWidth: 220)
+                Text("Preview refresh is capped independently; the output frame resolution and effects are unchanged. Sharper text adds a lightweight display-only filter.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Toggle("Adapt quality to thermal state", isOn: $configuration.scene.adaptsQualityToThermalState)
+                LabeledContent("Mac thermal state", value: thermalStateDescription)
+            }
+        }
+    }
+
+    private var hotkeyControls: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Global shortcuts", subtitle: "Shortcuts work while Screen Motion Lab is in the background. Click a combination and press the new keys.") {
+                HStack {
+                    Text("Registered shortcuts are stored locally and checked for duplicate assignments.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Restore defaults") { model.restoreDefaultShortcuts() }
+                        .buttonStyle(.bordered)
+                }
+                ForEach(model.shortcuts) { shortcut in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(shortcut.action.title).font(.system(size: 12, weight: .medium))
+                            Text(model.shortcutRegistration[shortcut.action]?.title ?? "Unavailable")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(shortcutStatusColor(model.shortcutRegistration[shortcut.action]))
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("Enabled", isOn: Binding(
+                            get: { shortcut.isEnabled },
+                            set: { model.setShortcutEnabled(shortcut.action, enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .help("Enable or disable this global shortcut")
+                        ShortcutRecorder(
+                            shortcut: shortcut,
+                            recordingAction: $recordingShortcutAction,
+                            onCapture: { action, keyCode, modifiers in
+                                model.updateShortcut(action, keyCode: keyCode, modifiers: modifiers)
+                            },
+                            onRecordingChanged: { model.setShortcutRecording($0) }
+                        )
+                        .frame(width: 168, height: 30)
+                    }
+                    .padding(.vertical, 5)
+                    if shortcut.action != model.shortcuts.last?.action { Divider().opacity(0.5) }
+                }
+                if model.shortcuts.contains(where: { model.shortcutRegistration[$0.action] == .unavailable }) {
+                    Label("macOS or another app is using one or more combinations. Assign a different key combination to those actions.", systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                }
+            }
+        }
+    }
+
+    private func shortcutStatusColor(_ status: ShortcutRegistrationStatus?) -> Color {
+        switch status {
+        case .some(.registered): Color.labGreen
+        case .some(.disabled): Color.labMuted
+        case .some(.conflict), .some(.unavailable), .none: Color.labOrange
+        }
+    }
+
+    private var thermalStateDescription: String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: "Normal"
+        case .fair: "Warm"
+        case .serious: "Hot"
+        case .critical: "Critical"
+        @unknown default: "Unknown"
+        }
+    }
+
+    private func backgroundSwatch(_ title: String, color: RGBAColor) -> some View {
+        Button {
+            configuration.scene.backgroundColor = color
+            configuration.scene.backgroundGradient = nil
+            configuration.scene.backgroundImageBookmark = nil
+        } label: {
+            VStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(Color(red: Double(color.red), green: Double(color.green), blue: Double(color.blue)))
+                    .frame(height: 34)
+                    .overlay {
+                        if configuration.scene.backgroundColor == color {
+                            RoundedRectangle(cornerRadius: 9).stroke(Color.labBlue, lineWidth: 2)
+                        }
+                    }
+                Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func backgroundGradientSwatch(_ title: String, color: RGBAColor) -> some View {
+        Button {
+            guard var gradient = configuration.scene.backgroundGradient else { return }
+            gradient.endColor = color
+            configuration.scene.backgroundGradient = gradient
+        } label: {
+            VStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(Color(red: Double(color.red), green: Double(color.green), blue: Double(color.blue)))
+                    .frame(height: 34)
+                    .overlay {
+                        if configuration.scene.backgroundGradient?.endColor == color {
+                            RoundedRectangle(cornerRadius: 9).stroke(Color.labBlue, lineWidth: 2)
+                        }
+                    }
+                Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func outputPreset(_ name: String, width: Int, height: Int) -> some View {
+        let active = configuration.scene.outputWidth == width && configuration.scene.outputHeight == height
+        return Button {
+            configuration.scene.outputWidth = width
+            configuration.scene.outputHeight = height
+        } label: {
+            Text(name)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(active ? Color.labBlue.opacity(0.16) : Color.labControlSurface, in: RoundedRectangle(cornerRadius: 9))
+                .overlay { RoundedRectangle(cornerRadius: 9).stroke(active ? Color.labBlue.opacity(0.6) : Color.labSeparator, lineWidth: 1) }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sectionDescription(_ section: LabSection) -> String {
+        switch section {
+        case .dashboard: "Live status and output"
+        case .scene: "Choose the source, background and blur layers"
+        case .camera: "Control focus, zoom and motion behavior"
+        case .appearance: "Style the final frame and window treatment"
+        case .output: "Manage the destinations for your finished video"
+        case .audio: "Control the sound sent alongside the OBS video source"
+        case .integrations: "Connect OBS Studio and inspect the local output server"
+        case .privacy: "Protect private windows and sensitive contexts"
+        case .hotkeys: "Assign and validate global keyboard shortcuts"
+        case .performance: "Monitor frame rate, latency and resource use"
+        case .diagnostics: "Inspect and export recent local events"
+        case .general: "Set launch and capture behavior"
+        }
+    }
+}
+
+private struct ManualCaptureSourcePicker: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    private var displays: [ManualCaptureSource] { model.manualCaptureSources.filter { $0.kind == .display } }
+    private var windows: [ManualCaptureSource] { model.manualCaptureSources.filter { $0.kind == .window } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Choose capture source")
+                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    Text("Select a display or an individual window for the live composition.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") {
+                    model.dismissManualSourcePicker()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            if model.isLoadingManualSources {
+                ProgressView("Loading displays and windows…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.manualCaptureSources.isEmpty {
+                ContentUnavailableView(
+                    "No capture sources found",
+                    systemImage: "rectangle.slash",
+                    description: Text("Check Screen Recording permission in System Settings and try again.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    if !displays.isEmpty {
+                        Section("Displays") {
+                            ForEach(displays) { source in sourceRow(source) }
+                        }
+                    }
+                    if !windows.isEmpty {
+                        Section("Windows") {
+                            ForEach(windows) { source in sourceRow(source) }
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            }
+            HStack {
+                Label("Screen Motion Lab only reads the source you select.", systemImage: "hand.raised")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Refresh") { model.refreshManualSources() }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .padding(22)
+        .background(Color.labBackground)
+    }
+
+    private func sourceRow(_ source: ManualCaptureSource) -> some View {
+        Button {
+            model.selectManualCaptureSource(source)
+            dismiss()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: source.kind == .display ? "display" : "macwindow")
+                    .font(.system(size: 17, weight: .medium))
+                    .frame(width: 30, height: 30)
+                    .background(Color.labBlue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(Color.labBlue)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(source.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    Text(source.subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "arrow.right.circle")
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SettingsCard<Content: View>: View {
+    let title: String
+    let subtitle: String
+    let content: Content
+
+    init(title: String, subtitle: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 14, weight: .semibold))
+                Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            content
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.labPanel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.labSeparator, lineWidth: 1) }
+    }
+}
+
+private struct ShortcutRecorder: NSViewRepresentable {
+    let shortcut: GlobalShortcut
+    @Binding var recordingAction: ShortcutAction?
+    let onCapture: (ShortcutAction, UInt32, UInt32) -> Void
+    let onRecordingChanged: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ShortcutCaptureTextField {
+        let field = ShortcutCaptureTextField()
+        field.onCaptured = { keyCode, modifiers in context.coordinator.onCaptured?(keyCode, modifiers) }
+        field.onCancelled = { context.coordinator.onCancelled?() }
+        field.onRecordingChanged = { active in context.coordinator.onRecordingChanged?(active) }
+        return field
+    }
+
+    func updateNSView(_ field: ShortcutCaptureTextField, context: Context) {
+        let action = shortcut.action
+        let recordingBinding = $recordingAction
+        context.coordinator.onCaptured = { keyCode, modifiers in
+            onCapture(action, keyCode, modifiers)
+            recordingBinding.wrappedValue = nil
+        }
+        context.coordinator.onCancelled = {
+            if recordingBinding.wrappedValue == action { recordingBinding.wrappedValue = nil }
+        }
+        context.coordinator.onRecordingChanged = { active in
+            if active {
+                recordingBinding.wrappedValue = action
+            } else if recordingBinding.wrappedValue == action {
+                recordingBinding.wrappedValue = nil
+            }
+            onRecordingChanged(recordingBinding.wrappedValue != nil)
+        }
+        field.displayLabel = shortcut.combinationLabel
+        let shouldRecord = recordingAction == action
+        if shouldRecord && !field.isRecording { field.beginRecording() }
+        else if !shouldRecord && field.isRecording { field.cancelRecording() }
+    }
+
+    final class Coordinator {
+        var onCaptured: ((UInt32, UInt32) -> Void)?
+        var onCancelled: (() -> Void)?
+        var onRecordingChanged: ((Bool) -> Void)?
+    }
+}
+
+private final class ShortcutCaptureTextField: NSTextField {
+    var displayLabel = "" {
+        didSet { if !isRecording { stringValue = displayLabel } }
+    }
+    var onCaptured: ((UInt32, UInt32) -> Void)?
+    var onCancelled: (() -> Void)?
+    var onRecordingChanged: ((Bool) -> Void)?
+    private(set) var isRecording = false
+    private var localKeyMonitor: Any?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isEditable = false
+        isSelectable = false
+        isBordered = true
+        bezelStyle = .roundedBezel
+        alignment = .center
+        font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        focusRingType = .default
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        beginRecording()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard isRecording else { return super.performKeyEquivalent(with: event) }
+        keyDown(with: event)
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isRecording else { return super.keyDown(with: event) }
+        capture(event)
+    }
+
+    private func capture(_ event: NSEvent) {
+        if event.keyCode == 53 {
+            onCancelled?()
+            cancelRecording()
+            return
+        }
+        let modifierKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62]
+        guard !modifierKeyCodes.contains(event.keyCode) else {
+            stringValue = "Add a non-modifier key"
+            return
+        }
+        let modifiers = ShortcutModifier.from(event.modifierFlags)
+        guard modifiers != 0 else {
+            stringValue = "Include a modifier key"
+            return
+        }
+        onCaptured?(UInt32(event.keyCode), modifiers)
+        finishRecording()
+    }
+
+    func beginRecording() {
+        guard !isRecording else { return }
+        isRecording = true
+        stringValue = "Press shortcut…"
+        window?.makeFirstResponder(self)
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isRecording else { return event }
+            self.capture(event)
+            return nil
+        }
+        onRecordingChanged?(true)
+    }
+
+    func cancelRecording() {
+        guard isRecording else { return }
+        finishRecording()
+    }
+
+    private func finishRecording() {
+        isRecording = false
+        if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor) }
+        localKeyMonitor = nil
+        stringValue = displayLabel
+        onRecordingChanged?(false)
+    }
+}
+
+private struct LabeledSlider: View {
+    let title: String
+    @Binding var value: Float
+    let range: ClosedRange<Float>
+    let suffix: String
+    var multiplier: Float = 1
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Text(title).font(.system(size: 12)).frame(width: 145, alignment: .leading)
+            Slider(
+                value: Binding(get: { Double(value) }, set: { value = Float($0) }),
+                in: Double(range.lowerBound) ... Double(range.upperBound)
+            )
+            Group {
+                if multiplier == 1 {
+                    Text("\(value, specifier: "%.2f")\(suffix)")
+                } else {
+                    Text("\(value * multiplier, specifier: "%.0f")\(suffix)")
+                }
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .frame(width: 62, alignment: .trailing)
+        }
+    }
+}
+
+private struct MetricCard: View {
+    let title: String
+    let value: String
+    let symbol: String
+    let accent: Color
+
+    var body: some View {
+        HStack(spacing: 11) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(accent)
+                .frame(width: 34, height: 34)
+                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 9, weight: .bold, design: .rounded)).tracking(0.7).foregroundStyle(.tertiary)
+                Text(value).font(.system(size: 12, weight: .semibold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.labPanel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.labSeparator, lineWidth: 1) }
+    }
+}
+
+extension Color {
+    private static func adaptive(light: NSColor, dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        })
+    }
+
+    static let labBackground = adaptive(
+        light: NSColor(srgbRed: 0.953, green: 0.963, blue: 0.979, alpha: 1),
+        dark: NSColor(srgbRed: 0.055, green: 0.063, blue: 0.082, alpha: 1)
+    )
+    static let labSidebar = adaptive(
+        light: NSColor(srgbRed: 0.925, green: 0.938, blue: 0.959, alpha: 1),
+        dark: NSColor(srgbRed: 0.071, green: 0.078, blue: 0.098, alpha: 1)
+    )
+    static let labPanel = adaptive(
+        light: NSColor(srgbRed: 0.99, green: 0.993, blue: 0.999, alpha: 1),
+        dark: NSColor(srgbRed: 0.091, green: 0.101, blue: 0.125, alpha: 1)
+    )
+    static let labSeparator = adaptive(
+        light: NSColor.black.withAlphaComponent(0.09),
+        dark: NSColor.white.withAlphaComponent(0.08)
+    )
+    static let labSelection = adaptive(
+        light: NSColor(srgbRed: 0.29, green: 0.56, blue: 1, alpha: 0.14),
+        dark: NSColor.white.withAlphaComponent(0.09)
+    )
+    static let labControlSurface = adaptive(
+        light: NSColor.black.withAlphaComponent(0.035),
+        dark: NSColor.white.withAlphaComponent(0.05)
+    )
+    static let labMuted = adaptive(
+        light: NSColor(srgbRed: 0.55, green: 0.58, blue: 0.64, alpha: 1),
+        dark: NSColor.white.withAlphaComponent(0.3)
+    )
+    static let labBlue = Color(red: 0.29, green: 0.56, blue: 1.0)
+    static let labViolet = Color(red: 0.52, green: 0.39, blue: 0.98)
+    static let labGreen = Color(red: 0.24, green: 0.82, blue: 0.56)
+    static let labRed = Color(red: 1.0, green: 0.35, blue: 0.39)
+    static let labOrange = Color(red: 1.0, green: 0.66, blue: 0.28)
+}

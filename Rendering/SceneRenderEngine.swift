@@ -1,0 +1,1532 @@
+import AVFoundation
+import CoreVideo
+import Foundation
+import ImageIO
+import IOSurface
+import Metal
+import MetalKit
+import QuartzCore
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+final class SceneRenderEngine {
+    private struct Parameters {
+        var scene: SceneConfiguration
+        var systemReduceMotionEnabled: Bool
+        var blurMasks: [SIMD4<Float>]
+        var alwaysBlurMasks: [SIMD4<Float>]
+        var privacyMasks: [SIMD4<Float>]
+        var shaderBackground: SIMD4<Float>
+        var shaderBackgroundSecondary: SIMD4<Float>
+        var shaderGradient: SIMD4<Float>
+        var shaderBorderColor: SIMD4<Float>
+        var shaderCursorColor: SIMD4<Float>
+        var shaderClickColor: SIMD4<Float>
+        var foregroundWindowRect: NormalizedBlurMask?
+        var activeWindowRect: NormalizedBlurMask?
+        var privacyProtectionAvailable: Bool
+        var emergencyPrivacyShieldActive: Bool
+        var cursorState: CursorRenderState
+        var backgroundTexture: MTLTexture?
+        var cursorImageTexture: MTLTexture?
+        var revision: UInt64
+    }
+
+    private let sourceFrames: CapturedFrameBuffer
+    private let outputFrames: CapturedFrameBuffer
+    private let device: MTLDevice?
+    private let commandQueue: MTLCommandQueue?
+    private let textureCache: CVMetalTextureCache?
+    private let sdrPipeline: MTLRenderPipelineState?
+    private let hdrPipeline: MTLRenderPipelineState?
+    private let blurDownsamplePipeline: MTLRenderPipelineState?
+    private let blurHorizontalPipeline: MTLRenderPipelineState?
+    private let blurVerticalPipeline: MTLRenderPipelineState?
+    private let syphonToneMapPipeline: MTLRenderPipelineState?
+    private let syphonP3ConversionPipeline: MTLRenderPipelineState?
+    private let syphonOutput: SyphonOutput?
+    private let fallbackBackgroundTexture: MTLTexture?
+    private let fallbackCursorTexture: MTLTexture?
+    private let cameraDirector = CameraDirector()
+    private let renderQueue = DispatchQueue(label: "com.screenmotionlab.render", qos: .userInteractive)
+    private let backgroundLoadQueue = DispatchQueue(label: "com.screenmotionlab.background-image", qos: .userInitiated)
+    private let inFlightFrames = DispatchSemaphore(value: 1)
+    private let lock = NSLock()
+    private var parameters: Parameters
+    private var backgroundLoadGeneration: UInt64 = 0
+    private var backgroundMedia: BackgroundMedia?
+    private var cursorImageLoadGeneration: UInt64 = 0
+    private var frozenSource: CVPixelBuffer?
+    private var frozenMetadata: CapturedFrameMetadata?
+    private var frozenCameraPose: CameraPose?
+    private var frozenCursorState: CursorRenderState?
+    private var sourceObserverID: UUID?
+    private var renderScheduled = false
+    private var animationTickScheduled = false
+    private var lastRenderedSourceGeneration: UInt64?
+    private var lastRenderedSourceEpoch: UInt64?
+    private var droppedFrameAccountingBaseline: UInt64?
+    private var droppedSourceFrameCount: UInt64 = 0
+    private var pool: CVPixelBufferPool?
+    // Accessed only on renderQueue; inFlightFrames serializes GPU use of this intermediate texture.
+    private var syphonConvertedTexture: MTLTexture?
+    // Blur targets are half-resolution or smaller and are reused on the render queue.
+    private var blurReducedTexture: MTLTexture?
+    private var blurHorizontalTexture: MTLTexture?
+    private var blurVerticalTexture: MTLTexture?
+    private var blurTextureSize = CGSize.zero
+    private var outputPoolFreeBufferObserver: NSObjectProtocol?
+    private var poolSize = CGSize.zero
+    private var captureIsActive = false
+    var onOutputRenderFailure: ((String) -> Void)?
+    private var poolPixelFormat: OSType = 0
+    private var outputBufferAllocationAttributes: CFDictionary = [
+        kCVPixelBufferPoolAllocationThresholdKey as String: 6
+    ] as CFDictionary
+
+    var initializationError: String? {
+        guard device != nil else { return "Metal is unavailable on this Mac." }
+        guard commandQueue != nil else { return "Metal could not create a GPU command queue." }
+        guard textureCache != nil else { return "Metal could not create a Core Video texture cache." }
+        guard sdrPipeline != nil else { return "Metal could not create the SDR rendering pipeline." }
+        return nil
+    }
+
+    func renderingError(for scene: SceneConfiguration) -> String? {
+        if let initializationError { return initializationError }
+        if scene.activeOutputColorSpace.isHDR, hdrPipeline == nil {
+            return "Metal could not create the HDR rendering pipeline. Select an SDR output color space or update macOS and restart Screen Motion Lab."
+        }
+        let needsSourceBlur = scene.blurRadius > 0 && (
+            scene.blurMode == .entireFrame
+                || scene.blurMode == .selectedWindows
+                || (scene.sceneMode == .screen && scene.blurMode == .background)
+        )
+        if needsSourceBlur,
+           (blurDownsamplePipeline == nil || blurHorizontalPipeline == nil || blurVerticalPipeline == nil) {
+            return "Metal could not create the reduced-resolution blur pipelines. Disable source blur or update macOS and restart Screen Motion Lab."
+        }
+        return nil
+    }
+
+    func syphonRenderingError(for scene: SceneConfiguration) -> String? {
+        if let renderingError = renderingError(for: scene) { return renderingError }
+        switch scene.activeOutputColorSpace {
+        case .sRGB:
+            return nil
+        case .displayP3 where syphonP3ConversionPipeline == nil:
+            return "Metal could not create the Display P3 to sRGB conversion pipeline required by Syphon."
+        case .hdrDisplayP3PQ where syphonToneMapPipeline == nil:
+            return "Metal could not create the HDR tone mapping pipeline required by Syphon."
+        default:
+            return nil
+        }
+    }
+
+    init(sourceFrames: CapturedFrameBuffer, outputFrames: CapturedFrameBuffer) {
+        self.sourceFrames = sourceFrames
+        self.outputFrames = outputFrames
+        let initialScene = SceneConfiguration.standard
+        let initialColorSpace = initialScene.activeOutputColorSpace
+        parameters = Parameters(
+            scene: initialScene,
+            systemReduceMotionEnabled: false,
+            blurMasks: [],
+            alwaysBlurMasks: [],
+            privacyMasks: [],
+            shaderBackground: Self.shaderColor(initialScene.backgroundColor, colorSpace: initialColorSpace),
+            shaderBackgroundSecondary: Self.shaderColor(initialScene.backgroundGradient?.endColor ?? initialScene.backgroundColor, colorSpace: initialColorSpace),
+            shaderGradient: Self.gradientParameters(initialScene.backgroundGradient),
+            shaderBorderColor: Self.shaderColor(initialScene.windowBorderColor, colorSpace: initialColorSpace),
+            shaderCursorColor: Self.shaderColor(initialScene.cursor.color, colorSpace: initialColorSpace),
+            shaderClickColor: Self.shaderColor(initialScene.cursor.clickColor, colorSpace: initialColorSpace),
+            foregroundWindowRect: nil,
+            activeWindowRect: nil,
+            privacyProtectionAvailable: true,
+            emergencyPrivacyShieldActive: false,
+            cursorState: .hidden,
+            backgroundTexture: nil,
+            cursorImageTexture: nil,
+            revision: 0
+        )
+
+        device = MTLCreateSystemDefaultDevice()
+        commandQueue = device?.makeCommandQueue()
+        syphonOutput = device.map { SyphonOutput(device: $0) }
+        fallbackBackgroundTexture = device.flatMap { Self.makeFallbackBackgroundTexture(device: $0) }
+        fallbackCursorTexture = device.flatMap { Self.makeFallbackCursorTexture(device: $0) }
+
+        var cache: CVMetalTextureCache?
+        if let device {
+            _ = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        }
+        textureCache = cache
+
+        var sdrPipelineState: MTLRenderPipelineState?
+        var hdrPipelineState: MTLRenderPipelineState?
+        var blurDownsamplePipelineState: MTLRenderPipelineState?
+        var blurHorizontalPipelineState: MTLRenderPipelineState?
+        var blurVerticalPipelineState: MTLRenderPipelineState?
+        var toneMapPipelineState: MTLRenderPipelineState?
+        var p3ConversionPipelineState: MTLRenderPipelineState?
+        if let device,
+           let library = device.makeDefaultLibrary(),
+           let vertex = library.makeFunction(name: "previewVertex"),
+           let fragment = library.makeFunction(name: "previewFragment") {
+            for pixelFormat in [MTLPixelFormat.bgra8Unorm, .rgba16Float] {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertex
+                descriptor.fragmentFunction = fragment
+                descriptor.colorAttachments[0].pixelFormat = pixelFormat
+                if let pipeline = try? device.makeRenderPipelineState(descriptor: descriptor) {
+                    if pixelFormat == .rgba16Float { hdrPipelineState = pipeline }
+                    else { sdrPipelineState = pipeline }
+                }
+            }
+            for (name, destination) in [
+                ("blurDownsampleFragment", 0),
+                ("blurHorizontalFragment", 1),
+                ("blurVerticalFragment", 2)
+            ] {
+                guard let fragment = library.makeFunction(name: name) else { continue }
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertex
+                descriptor.fragmentFunction = fragment
+                descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+                guard let pipeline = try? device.makeRenderPipelineState(descriptor: descriptor) else { continue }
+                switch destination {
+                case 0: blurDownsamplePipelineState = pipeline
+                case 1: blurHorizontalPipelineState = pipeline
+                default: blurVerticalPipelineState = pipeline
+                }
+            }
+            if let toneMapFragment = library.makeFunction(name: "toneMapFragment") {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertex
+                descriptor.fragmentFunction = toneMapFragment
+                descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                toneMapPipelineState = try? device.makeRenderPipelineState(descriptor: descriptor)
+            }
+            if let p3ConversionFragment = library.makeFunction(name: "p3ToSRGBFragment") {
+                let descriptor = MTLRenderPipelineDescriptor()
+                descriptor.vertexFunction = vertex
+                descriptor.fragmentFunction = p3ConversionFragment
+                descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                p3ConversionPipelineState = try? device.makeRenderPipelineState(descriptor: descriptor)
+            }
+        }
+        sdrPipeline = sdrPipelineState
+        hdrPipeline = hdrPipelineState
+        blurDownsamplePipeline = blurDownsamplePipelineState
+        blurHorizontalPipeline = blurHorizontalPipelineState
+        blurVerticalPipeline = blurVerticalPipelineState
+        syphonToneMapPipeline = toneMapPipelineState
+        syphonP3ConversionPipeline = p3ConversionPipelineState
+
+        sourceObserverID = sourceFrames.addFrameObserver { [weak self] snapshot in
+            guard let self else { return }
+            if snapshot.pixelBuffer == nil {
+                self.lock.lock()
+                self.frozenSource = nil
+                self.frozenMetadata = nil
+                self.frozenCameraPose = nil
+                self.frozenCursorState = nil
+                self.parameters.revision &+= 1
+                self.lock.unlock()
+                self.outputFrames.clear()
+                self.releaseInactiveResources(afterEpoch: snapshot.epoch)
+            } else {
+                self.lock.lock()
+                let isFrozen = self.frozenSource != nil
+                self.lock.unlock()
+                if !isFrozen { self.scheduleRender() }
+            }
+        }
+    }
+
+    deinit {
+        if let sourceObserverID { sourceFrames.removeFrameObserver(sourceObserverID) }
+        if let outputPoolFreeBufferObserver {
+            NotificationCenter.default.removeObserver(outputPoolFreeBufferObserver)
+        }
+    }
+
+    func update(
+        scene: SceneConfiguration,
+        blurMasks: [NormalizedBlurMask],
+        alwaysBlurMasks: [NormalizedBlurMask],
+        privacyMasks: [NormalizedBlurMask],
+        foregroundWindowRect: NormalizedBlurMask?,
+        privacyProtectionAvailable: Bool
+    ) {
+        let outputColorSpace = scene.activeOutputColorSpace
+        let shaderBackground = Self.shaderColor(scene.backgroundColor, colorSpace: outputColorSpace)
+        let shaderBackgroundSecondary = Self.shaderColor(scene.backgroundGradient?.endColor ?? scene.backgroundColor, colorSpace: outputColorSpace)
+        let shaderGradient = Self.gradientParameters(scene.backgroundGradient)
+        let shaderBorderColor = Self.shaderColor(scene.windowBorderColor, colorSpace: outputColorSpace)
+        let shaderCursorColor = Self.shaderColor(scene.cursor.color, colorSpace: outputColorSpace)
+        let shaderClickColor = Self.shaderColor(scene.cursor.clickColor, colorSpace: outputColorSpace)
+        lock.lock()
+        let nextPrivacyMasks = privacyMasks.prefix(32).map(\.metalValue)
+        let privacyMasksChanged = parameters.privacyMasks != nextPrivacyMasks
+        let backgroundImageChanged = parameters.scene.backgroundImageBookmark != scene.backgroundImageBookmark
+        let cursorSettings = scene.cursor
+        let cursorImageChanged = parameters.scene.cursor.imageBookmark != cursorSettings.imageBookmark
+        if backgroundImageChanged {
+            backgroundLoadGeneration &+= 1
+            backgroundMedia = nil
+        }
+        if cursorImageChanged { cursorImageLoadGeneration &+= 1 }
+        let backgroundLoadGeneration = self.backgroundLoadGeneration
+        let cursorImageLoadGeneration = self.cursorImageLoadGeneration
+        parameters = Parameters(
+            scene: scene,
+            systemReduceMotionEnabled: parameters.systemReduceMotionEnabled,
+            blurMasks: blurMasks.prefix(32).map(\.metalValue),
+            alwaysBlurMasks: alwaysBlurMasks.prefix(32).map(\.metalValue),
+            privacyMasks: nextPrivacyMasks,
+            shaderBackground: shaderBackground,
+            shaderBackgroundSecondary: shaderBackgroundSecondary,
+            shaderGradient: shaderGradient,
+            shaderBorderColor: shaderBorderColor,
+            shaderCursorColor: shaderCursorColor,
+            shaderClickColor: shaderClickColor,
+            foregroundWindowRect: foregroundWindowRect,
+            activeWindowRect: parameters.activeWindowRect,
+            privacyProtectionAvailable: privacyProtectionAvailable,
+            emergencyPrivacyShieldActive: parameters.emergencyPrivacyShieldActive,
+            cursorState: parameters.cursorState,
+            backgroundTexture: backgroundImageChanged ? nil : parameters.backgroundTexture,
+            cursorImageTexture: cursorImageChanged ? nil : parameters.cursorImageTexture,
+            revision: parameters.revision &+ 1
+        )
+        lock.unlock()
+        if backgroundImageChanged, let bookmark = scene.backgroundImageBookmark {
+            backgroundLoadQueue.async { [weak self] in
+                self?.loadBackgroundTexture(bookmark, generation: backgroundLoadGeneration)
+            }
+        }
+        if cursorImageChanged, let bookmark = cursorSettings.imageBookmark {
+            backgroundLoadQueue.async { [weak self] in
+                self?.loadCursorImageTexture(bookmark, generation: cursorImageLoadGeneration)
+            }
+        }
+        if privacyMasksChanged
+            || !privacyProtectionAvailable
+            || (scene.sceneMode == .selectedWindowOnBackground && foregroundWindowRect == nil) {
+            outputFrames.clear()
+        }
+        scheduleRender()
+    }
+
+    func updateActiveWindowRect(_ rect: NormalizedBlurMask?) {
+        lock.lock()
+        guard parameters.activeWindowRect != rect else {
+            lock.unlock()
+            return
+        }
+        parameters.activeWindowRect = rect
+        parameters.revision &+= 1
+        lock.unlock()
+        scheduleRender()
+    }
+
+    func setEmergencyPrivacyShield(_ active: Bool) {
+        lock.lock()
+        guard parameters.emergencyPrivacyShieldActive != active else {
+            lock.unlock()
+            return
+        }
+        parameters.emergencyPrivacyShieldActive = active
+        parameters.revision &+= 1
+        lock.unlock()
+        if active { outputFrames.clear() }
+        scheduleRender()
+    }
+
+    func setFrozen(_ frozen: Bool) {
+        let sourceSnapshot = frozen ? sourceFrames.latest : nil
+        let source = sourceSnapshot?.pixelBuffer
+        let cameraPose = frozen ? cameraDirector.currentPose() : nil
+        lock.lock()
+        frozenSource = source
+        frozenMetadata = sourceSnapshot?.metadata
+        frozenCameraPose = cameraPose
+        frozenCursorState = frozen ? parameters.cursorState : nil
+        if !frozen { droppedFrameAccountingBaseline = sourceFrames.latest.generation }
+        parameters.revision &+= 1
+        lock.unlock()
+        scheduleRender()
+    }
+
+    func setSyphonEnabled(_ enabled: Bool) throws {
+        guard let syphonOutput else { throw SyphonOutputError.serverUnavailable }
+        lock.lock()
+        defer { lock.unlock() }
+        try syphonOutput.setEnabled(enabled)
+    }
+
+    func requestRender() {
+        scheduleRender()
+    }
+
+    func setCaptureActive(_ active: Bool) {
+        lock.lock()
+        guard captureIsActive != active else {
+            lock.unlock()
+            return
+        }
+        captureIsActive = active
+        lock.unlock()
+        if !active {
+            releaseInactiveResources(afterEpoch: sourceFrames.latest.epoch)
+        }
+    }
+
+    func handleMemoryPressure(isCritical: Bool) {
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            // Wait until the current command buffer has finished using reusable
+            // textures before dropping their last strong references.
+            self.inFlightFrames.wait()
+            if let textureCache = self.textureCache {
+                CVMetalTextureCacheFlush(textureCache, 0)
+            }
+            if let pool = self.pool {
+                CVPixelBufferPoolFlush(pool, .excessBuffers)
+            }
+            self.syphonConvertedTexture = nil
+            self.blurReducedTexture = nil
+            self.blurHorizontalTexture = nil
+            self.blurVerticalTexture = nil
+            self.blurTextureSize = .zero
+            self.inFlightFrames.signal()
+            NSLog(
+                "Screen Motion Lab released reusable GPU resources after %@ memory pressure.",
+                isCritical ? "critical" : "warning"
+            )
+            // Recreate any resources required by the current scene on demand.
+            self.scheduleRender()
+        }
+    }
+
+    private func releaseInactiveResources(afterEpoch epoch: UInt64) {
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            let initialSnapshot = self.sourceFrames.latest
+            self.lock.lock()
+            let captureIsActive = self.captureIsActive
+            self.lock.unlock()
+            guard !captureIsActive, initialSnapshot.epoch == epoch else { return }
+            self.inFlightFrames.wait()
+            let latestSnapshot = self.sourceFrames.latest
+            self.lock.lock()
+            let captureIsActiveAfterWait = self.captureIsActive
+            self.lock.unlock()
+            guard !captureIsActiveAfterWait, latestSnapshot.epoch == epoch else {
+                self.inFlightFrames.signal()
+                return
+            }
+            if let textureCache = self.textureCache {
+                CVMetalTextureCacheFlush(textureCache, 0)
+            }
+            if let pool = self.pool {
+                CVPixelBufferPoolFlush(pool, .excessBuffers)
+            }
+            if let outputPoolFreeBufferObserver {
+                NotificationCenter.default.removeObserver(outputPoolFreeBufferObserver)
+                self.outputPoolFreeBufferObserver = nil
+            }
+            self.pool = nil
+            self.poolSize = .zero
+            self.poolPixelFormat = 0
+            self.syphonConvertedTexture = nil
+            self.blurReducedTexture = nil
+            self.blurHorizontalTexture = nil
+            self.blurVerticalTexture = nil
+            self.blurTextureSize = .zero
+            self.inFlightFrames.signal()
+        }
+    }
+
+    var syphonHasClients: Bool { syphonOutput?.hasClients ?? false }
+
+    var droppedFrames: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return droppedSourceFrameCount
+    }
+
+    func updateCameraTarget(_ pose: CameraPose) {
+        lock.lock()
+        let cameraConfiguration = Self.effectiveCameraConfiguration(
+            parameters.scene.camera,
+            systemReduceMotionEnabled: parameters.systemReduceMotionEnabled
+        )
+        lock.unlock()
+        if cameraDirector.setTarget(pose, configuration: cameraConfiguration) {
+            scheduleRender()
+        }
+    }
+
+    func targetCameraPose() -> CameraPose { cameraDirector.targetPose() }
+
+    func setSystemReduceMotionEnabled(_ enabled: Bool) {
+        lock.lock()
+        guard parameters.systemReduceMotionEnabled != enabled else {
+            lock.unlock()
+            return
+        }
+        parameters.systemReduceMotionEnabled = enabled
+        parameters.revision &+= 1
+        let cameraConfiguration = Self.effectiveCameraConfiguration(
+            parameters.scene.camera,
+            systemReduceMotionEnabled: enabled
+        )
+        lock.unlock()
+        _ = cameraDirector.setTarget(cameraDirector.targetPose(), configuration: cameraConfiguration)
+        scheduleRender()
+    }
+
+    func currentCameraPose() -> CameraPose {
+        cameraDirector.currentPose()
+    }
+
+    func updateCursorState(_ cursorState: CursorRenderState) {
+        lock.lock()
+        let changed = parameters.cursorState != cursorState
+        parameters.cursorState = cursorState
+        lock.unlock()
+        if changed { scheduleRender() }
+    }
+
+    private func scheduleRender(onlyWhileCaptureActive: Bool = false) {
+        lock.lock()
+        guard !onlyWhileCaptureActive || captureIsActive else {
+            lock.unlock()
+            return
+        }
+        guard !renderScheduled else {
+            lock.unlock()
+            return
+        }
+        renderScheduled = true
+        lock.unlock()
+
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            self.inFlightFrames.wait()
+            let snapshot = self.sourceFrames.latest
+            self.lock.lock()
+            let currentParameters = self.parameters
+            let frozenSource = self.frozenSource
+            let frozenCameraPose = self.frozenCameraPose
+            let frozenCursorState = self.frozenCursorState
+            if frozenSource == nil, snapshot.pixelBuffer != nil,
+               self.lastRenderedSourceEpoch == snapshot.epoch,
+               let previousGeneration = self.droppedFrameAccountingBaseline ?? self.lastRenderedSourceGeneration {
+                if snapshot.generation > previousGeneration {
+                    let sourceFramesSincePreviousRender = snapshot.generation - previousGeneration
+                    if sourceFramesSincePreviousRender > 1 {
+                        self.droppedSourceFrameCount &+= sourceFramesSincePreviousRender - 1
+                    }
+                }
+            }
+            self.droppedFrameAccountingBaseline = nil
+            self.lock.unlock()
+
+            let cameraIsAnimating = self.cameraDirector.isAnimating(configuration: Self.effectiveCameraConfiguration(
+                currentParameters.scene.camera,
+                systemReduceMotionEnabled: currentParameters.systemReduceMotionEnabled
+            ))
+            let sourceHasAdvanced = self.lastRenderedSourceGeneration != snapshot.generation
+            self.lastRenderedSourceGeneration = snapshot.generation
+            self.lastRenderedSourceEpoch = snapshot.epoch
+            let renderTime = sourceHasAdvanced && !cameraIsAnimating
+                ? snapshot.presentationTime
+                : CMClockGetTime(CMClockGetHostTimeClock())
+
+            if let source = frozenSource ?? snapshot.pixelBuffer {
+                if !self.render(
+                    source: source,
+                    metadata: frozenSource == nil ? snapshot.metadata : frozenMetadata,
+                    presentationTime: renderTime,
+                    sourceEpoch: snapshot.epoch,
+                    sourceGeneration: frozenSource == nil ? snapshot.generation : nil,
+                    parameters: currentParameters,
+                    cameraPoseOverride: frozenCameraPose,
+                    cursorStateOverride: frozenCursorState
+                ) {
+                    if frozenSource == nil, snapshot.pixelBuffer != nil {
+                        self.lock.lock()
+                        self.droppedSourceFrameCount &+= 1
+                        self.lock.unlock()
+                    }
+                    // Keep the last valid frame through transient GPU allocation
+                    // failures and superseded renders. Explicit source/privacy
+                    // transitions clear output elsewhere.
+                    self.inFlightFrames.signal()
+                }
+            } else {
+                self.inFlightFrames.signal()
+                self.outputFrames.clear()
+            }
+
+            self.lock.lock()
+            self.renderScheduled = false
+            let sourceChanged = self.frozenSource == nil && self.sourceFrames.latest.generation != snapshot.generation
+            let shouldRenderAgain = sourceChanged || self.parameters.revision != currentParameters.revision
+            self.lock.unlock()
+            if shouldRenderAgain { self.scheduleRender() }
+        }
+    }
+
+    private func scheduleAnimationTick(frameRate: Int) {
+        lock.lock()
+        guard captureIsActive, !animationTickScheduled else {
+            lock.unlock()
+            return
+        }
+        animationTickScheduled = true
+        lock.unlock()
+        renderQueue.asyncAfter(deadline: .now() + .nanoseconds(1_000_000_000 / max(frameRate, 1))) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.animationTickScheduled = false
+            let active = self.captureIsActive
+            self.lock.unlock()
+            if active { self.scheduleRender(onlyWhileCaptureActive: true) }
+        }
+    }
+
+    private func render(
+        source: CVPixelBuffer,
+        metadata: CapturedFrameMetadata?,
+        presentationTime: CMTime,
+        sourceEpoch: UInt64,
+        sourceGeneration: UInt64?,
+        parameters: Parameters,
+        cameraPoseOverride: CameraPose?,
+        cursorStateOverride: CursorRenderState?
+    ) -> Bool {
+        guard let commandQueue, let textureCache else { return false }
+        guard renderingError(for: parameters.scene) == nil else { return false }
+        lock.lock()
+        let backgroundMedia = self.backgroundMedia
+        lock.unlock()
+        let mediaFrame = backgroundMedia?.currentFrame(textureCache: textureCache)
+        let backgroundTexture = mediaFrame?.texture ?? parameters.backgroundTexture
+
+        let width = parameters.scene.outputWidth
+        let height = parameters.scene.outputHeight
+        let outputColorSpace = parameters.scene.activeOutputColorSpace
+        let isHDR = outputColorSpace.isHDR
+        guard width > 0,
+              height > 0,
+              let pipeline = isHDR ? hdrPipeline : sdrPipeline,
+              let destination = makeOutputBuffer(width: width, height: height, colorSpace: outputColorSpace) else { return false }
+        let sourcePixelFormat = CVPixelBufferGetPixelFormatType(source)
+        let sourceMetalFormat: MTLPixelFormat = sourcePixelFormat == kCVPixelFormatType_64RGBAHalf ? .rgba16Float : .bgra8Unorm
+        let outputMetalFormat: MTLPixelFormat = isHDR ? .rgba16Float : .bgra8Unorm
+
+        var sourceTextureReference: CVMetalTexture?
+        let sourceResult = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            source,
+            nil,
+            sourceMetalFormat,
+            CVPixelBufferGetWidth(source),
+            CVPixelBufferGetHeight(source),
+            0,
+            &sourceTextureReference
+        )
+
+        let outputTextureAttributes = [
+            kCVMetalTextureUsage as String: NSNumber(value: MTLTextureUsage.renderTarget.union(.shaderRead).rawValue)
+        ] as CFDictionary
+        var outputTextureReference: CVMetalTexture?
+        let outputResult = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            destination,
+            outputTextureAttributes,
+            outputMetalFormat,
+            width,
+            height,
+            0,
+            &outputTextureReference
+        )
+
+        guard sourceResult == kCVReturnSuccess,
+              outputResult == kCVReturnSuccess,
+              let sourceTextureReference,
+              let outputTextureReference,
+              let sourceTexture = CVMetalTextureGetTexture(sourceTextureReference),
+              let outputTexture = CVMetalTextureGetTexture(outputTextureReference) else { return false }
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
+
+        let thermalState = ProcessInfo.processInfo.thermalState
+        let shouldThrottle = parameters.scene.adaptsQualityToThermalState
+            && (thermalState == .serious || thermalState == .critical)
+        let cameraPose: CameraPose
+        if parameters.scene.sceneMode == .selectedWindowOnBackground
+            && !parameters.scene.cursorFollowOverlayEnabled {
+            let availableScale = 1 - 2 * parameters.scene.windowCompositionPadding
+            cameraPose = CameraPose(
+                centerX: 1 - parameters.scene.windowCompositionPositionX,
+                centerY: 1 - parameters.scene.windowCompositionPositionY,
+                zoom: parameters.scene.windowCompositionScale * availableScale
+            )
+        } else {
+            cameraPose = cameraPoseOverride ?? cameraDirector.pose(
+                at: presentationTime,
+                configuration: Self.effectiveCameraConfiguration(
+                    parameters.scene.camera,
+                    systemReduceMotionEnabled: parameters.systemReduceMotionEnabled
+                )
+            )
+        }
+        // SCStreamConfiguration already sizes the delivered pixel buffer to the
+        // chosen display or window. SCFrameInfo.contentRect describes the
+        // captured content in its own coordinate system, not a second crop of
+        // that buffer. Applying it here cuts off window edges and changes the
+        // aspect ratio when a window is moved or resized.
+        let sourceContentRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let sourceAspect = CGFloat(CVPixelBufferGetWidth(source))
+            / max(CGFloat(CVPixelBufferGetHeight(source)), 1)
+        let cursorState = cursorStateOverride ?? parameters.cursorState
+        let cursorSettings = parameters.scene.cursor
+        var uniforms = SceneRenderUniforms(
+            aspects: SIMD2<Float>(Float(width) / Float(height), Float(sourceAspect)),
+            background: parameters.shaderBackground,
+            backgroundSecondary: parameters.shaderBackgroundSecondary,
+            backgroundGradient: SIMD4<Float>(
+                parameters.shaderGradient.x,
+                parameters.shaderGradient.y,
+                parameters.shaderGradient.z,
+                parameters.shaderGradient.w > 0.5
+                    && parameters.scene.backgroundGradient?.animationEnabled == true
+                    ? 1 + Float(ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: 1000))
+                    : parameters.shaderGradient.w
+            ),
+            camera: SIMD4<Float>(
+                cameraPose.zoom,
+                cameraPose.centerX,
+                cameraPose.centerY,
+                Float(height)
+            ),
+            appearance: SIMD4<Float>(
+                parameters.scene.blurRadius,
+                parameters.scene.windowCornerRadius,
+                parameters.scene.windowBorderWidth,
+                parameters.scene.windowShadowRadius
+            ),
+            windowStyle: SIMD4<Float>(
+                parameters.scene.windowOpacity,
+                parameters.scene.highlightsActiveWindow ? 1 : 0,
+                0,
+                0
+            ),
+            modes: SIMD4<UInt32>(
+                parameters.scene.blurMode.shaderValue,
+                parameters.scene.sceneMode.shaderValue,
+                (parameters.scene.camera.mode == .fullScreen && parameters.scene.sceneMode == .screen)
+                    || parameters.scene.sceneMode == .selectedWindowOnBackground
+                    ? FitMode.fit.shaderValue
+                    : parameters.scene.fitMode.shaderValue,
+                UInt32(parameters.blurMasks.count)
+            ),
+            maskCounts: SIMD4<UInt32>(
+                UInt32(parameters.privacyMasks.count),
+                parameters.foregroundWindowRect == nil ? 0 : 1,
+                parameters.scene.performanceProfile.shaderValue,
+                shouldThrottle ? 1 : 0
+            ),
+            foreground: parameters.foregroundWindowRect?.metalValue ?? SIMD4<Float>(0, 0, 1, 1),
+            sourceContent: SIMD4<Float>(
+                Float(sourceContentRect.minX),
+                Float(sourceContentRect.minY),
+                Float(sourceContentRect.width),
+                Float(sourceContentRect.height)
+            ),
+            focusRect: parameters.activeWindowRect?.metalValue ?? .zero,
+            borderColor: parameters.shaderBorderColor,
+            safety: SIMD4<UInt32>(
+                parameters.privacyProtectionAvailable && !parameters.emergencyPrivacyShieldActive ? 1 : 0,
+                backgroundTexture == nil ? 0 : 1,
+                parameters.emergencyPrivacyShieldActive ? 1 : 0,
+                parameters.cursorImageTexture == nil ? 0 : 1
+            ),
+            cursor: SIMD4<Float>(
+                cursorState.pointerX,
+                cursorState.pointerY,
+                cursorSettings.size,
+                cursorSettings.mode.shaderValue
+            ),
+            cursorColor: parameters.shaderCursorColor,
+            click: SIMD4<Float>(
+                cursorState.clickAge,
+                cursorState.clickKind,
+                cursorSettings.clickDuration,
+                cursorSettings.clickRadius
+            ),
+            clickColor: parameters.shaderClickColor,
+            cursorOptions: SIMD4<Float>(
+                cursorSettings.shadowEnabled ? 1 : 0,
+                cursorSettings.highlightEnabled ? 1 : 0,
+                cursorSettings.style.shaderValue,
+                cursorState.pointerVisible ? 1 : 0
+            ),
+            clickOptions: SIMD4<Float>(
+                cursorSettings.clickRingEnabled ? 1 : 0,
+                cursorSettings.rippleEnabled ? 1 : 0,
+                cursorSettings.scaleOnClickEnabled ? 1 : 0,
+                cursorSettings.clickHighlightEnabled ? 1 : 0
+            ),
+            clickPosition: SIMD4<Float>(
+                cursorState.clickX,
+                cursorState.clickY,
+                cursorSettings.doubleClickEnabled ? 1 : 0,
+                cursorSettings.rightClickEnabled ? 1 : 0
+            ),
+            placement: SIMD4<Float>(
+                parameters.scene.placementScale,
+                parameters.scene.placementPositionX,
+                parameters.scene.placementPositionY,
+                0
+            ),
+            colorSpace: SIMD4<Float>(isHDR ? 1 : 0, outputColorSpace.requiresWideGamut ? 1 : 0, 0, 0),
+            blur: .zero,
+            alwaysBlur: SIMD4<UInt32>(UInt32(parameters.alwaysBlurMasks.count), 0, 0, 0)
+        )
+
+        let needsSourceBlur = parameters.privacyProtectionAvailable
+            && !parameters.emergencyPrivacyShieldActive
+            && (parameters.scene.blurRadius > 0 || !parameters.alwaysBlurMasks.isEmpty) && (
+            parameters.scene.blurMode == .entireFrame
+                || (parameters.scene.blurMode == .selectedWindows && !parameters.blurMasks.isEmpty)
+                || (parameters.scene.blurMode == .background && parameters.scene.sceneMode == .screen)
+                || !parameters.alwaysBlurMasks.isEmpty
+        )
+        var blurredSourceTexture: MTLTexture?
+        if needsSourceBlur {
+            guard let blurDownsamplePipeline,
+                  let blurHorizontalPipeline,
+                  let blurVerticalPipeline,
+                  let blurTargets = makeBlurTextures(
+                    sourceTexture: sourceTexture,
+                    sourceContentRect: sourceContentRect,
+                    outputSize: CGSize(width: width, height: height)
+                  ) else {
+                onOutputRenderFailure?("Metal could not allocate the reduced-resolution blur targets.")
+                return false
+            }
+            uniforms.blur = blurParameters(
+                scene: parameters.scene,
+                cameraPose: cameraPose,
+                sourceAspect: sourceAspect,
+                foreground: parameters.foregroundWindowRect?.metalValue ?? SIMD4<Float>(0, 0, 1, 1),
+                outputSize: CGSize(width: width, height: height),
+                sourceContentRect: sourceContentRect,
+                blurSize: blurTargets.size,
+                minimumRadius: parameters.alwaysBlurMasks.isEmpty ? 0 : 40
+            )
+            guard encodeBlurPass(
+                source: sourceTexture,
+                destination: blurTargets.reduced,
+                pipeline: blurDownsamplePipeline,
+                commandBuffer: commandBuffer,
+                uniforms: &uniforms
+            ), encodeBlurPass(
+                source: blurTargets.reduced,
+                destination: blurTargets.horizontal,
+                pipeline: blurHorizontalPipeline,
+                commandBuffer: commandBuffer,
+                uniforms: &uniforms
+            ), encodeBlurPass(
+                source: blurTargets.horizontal,
+                destination: blurTargets.vertical,
+                pipeline: blurVerticalPipeline,
+                commandBuffer: commandBuffer,
+                uniforms: &uniforms
+            ) else {
+                onOutputRenderFailure?("Metal could not encode the reduced-resolution blur passes.")
+                return false
+            }
+            blurredSourceTexture = blurTargets.vertical
+        }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = outputTexture
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(sourceTexture, index: 0)
+        encoder.setFragmentTexture(blurredSourceTexture ?? sourceTexture, index: 1)
+        encoder.setFragmentTexture(backgroundTexture ?? fallbackBackgroundTexture, index: 3)
+        encoder.setFragmentTexture(parameters.cursorImageTexture ?? fallbackCursorTexture, index: 4)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SceneRenderUniforms>.stride, index: 0)
+        if !parameters.blurMasks.isEmpty {
+            parameters.blurMasks.withUnsafeBufferPointer { values in
+                if let baseAddress = values.baseAddress {
+                    encoder.setFragmentBytes(baseAddress, length: MemoryLayout<SIMD4<Float>>.stride * values.count, index: 1)
+                }
+            }
+        }
+        if !parameters.privacyMasks.isEmpty {
+            parameters.privacyMasks.withUnsafeBufferPointer { values in
+                if let baseAddress = values.baseAddress {
+                    encoder.setFragmentBytes(baseAddress, length: MemoryLayout<SIMD4<Float>>.stride * values.count, index: 2)
+                }
+            }
+        }
+        if !parameters.alwaysBlurMasks.isEmpty {
+            parameters.alwaysBlurMasks.withUnsafeBufferPointer { values in
+                if let baseAddress = values.baseAddress {
+                    encoder.setFragmentBytes(baseAddress, length: MemoryLayout<SIMD4<Float>>.stride * values.count, index: 3)
+                }
+            }
+        }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        let syphonConversionRequired = outputColorSpace.requiresWideGamut && syphonOutput?.hasClients == true
+        let toneMappedSyphonTexture: MTLTexture?
+        if syphonConversionRequired {
+            let pipeline = isHDR ? syphonToneMapPipeline : syphonP3ConversionPipeline
+            toneMappedSyphonTexture = pipeline.flatMap {
+                makeConvertedSyphonTexture(from: outputTexture, commandBuffer: commandBuffer, pipeline: $0)
+            }
+        } else {
+            toneMappedSyphonTexture = nil
+        }
+
+        let outputFrameStore = self.outputFrames
+        let sourceFrameStore = self.sourceFrames
+        let parameterLock = self.lock
+        let parameterRevision = parameters.revision
+        let sourceTextureLifetime = sourceTextureReference
+        let outputTextureLifetime = outputTextureReference
+        let toneMappedTextureLifetime = toneMappedSyphonTexture
+        let backgroundTextureLifetime = mediaFrame?.lifetime
+        let backgroundPixelBufferLifetime = mediaFrame?.pixelBuffer
+
+        // Serialize submission with scene updates and discard source frames
+        // that were already superseded while this render was being prepared.
+        lock.lock()
+        let latestSource = sourceFrameStore.latest
+        let sourceIsCurrent = latestSource.epoch == sourceEpoch
+            && sourceGeneration.map { $0 == latestSource.generation } != false
+        guard self.parameters.revision == parameterRevision, sourceIsCurrent else {
+            lock.unlock()
+            return false
+        }
+        commandBuffer.addCompletedHandler { buffer in
+            parameterLock.lock()
+            let configurationIsCurrent = self.parameters.revision == parameterRevision
+            let captureIsActive = self.captureIsActive
+            let isFrozen = self.frozenSource != nil
+            parameterLock.unlock()
+            let latestSource = sourceFrameStore.latest
+            let sourceIsCurrent = latestSource.epoch == sourceEpoch
+                && sourceGeneration.map { $0 == latestSource.generation } != false
+            if buffer.status == .completed,
+               configurationIsCurrent,
+               sourceIsCurrent {
+                outputFrameStore.publish(destination, presentationTime: presentationTime)
+                if syphonConversionRequired,
+                   toneMappedTextureLifetime == nil,
+                   self.syphonOutput?.hasClients == true {
+                    try? self.syphonOutput?.setEnabled(false)
+                    self.onOutputRenderFailure?("Syphon could not allocate its color-converted output texture.")
+                }
+                let animatedBackground = parameters.scene.backgroundGradient?.animationEnabled == true
+                    || backgroundMedia?.isAnimated == true
+                if captureIsActive && !isFrozen && (animatedBackground || self.cameraDirector.isAnimating(configuration: Self.effectiveCameraConfiguration(
+                    parameters.scene.camera,
+                    systemReduceMotionEnabled: parameters.systemReduceMotionEnabled
+                ))) {
+                    let frameRate = animatedBackground
+                        ? min(max(parameters.scene.outputFramesPerSecond, 1), 30)
+                        : min(max(parameters.scene.outputFramesPerSecond, 1), 120)
+                    self.scheduleAnimationTick(frameRate: frameRate)
+                }
+            } else if buffer.status != .completed {
+                if configurationIsCurrent && sourceIsCurrent {
+                    try? self.syphonOutput?.setEnabled(false)
+                    self.onOutputRenderFailure?(buffer.error?.localizedDescription ?? "The Metal command buffer failed.")
+                }
+            }
+            _ = sourceTextureLifetime
+            _ = outputTextureLifetime
+            _ = toneMappedTextureLifetime
+            _ = backgroundTextureLifetime
+            _ = backgroundPixelBufferLifetime
+            self.inFlightFrames.signal()
+        }
+        if let syphonOutput {
+            if outputColorSpace.requiresWideGamut {
+                if let toneMappedSyphonTexture {
+                    syphonOutput.publish(texture: toneMappedSyphonTexture, on: commandBuffer, width: width, height: height)
+                }
+            } else {
+                syphonOutput.publish(texture: outputTexture, on: commandBuffer, width: width, height: height)
+            }
+        }
+        commandBuffer.commit()
+        lock.unlock()
+        return true
+    }
+
+    private struct BlurTextureSet {
+        let reduced: MTLTexture
+        let horizontal: MTLTexture
+        let vertical: MTLTexture
+        let size: CGSize
+    }
+
+    private static func effectiveCameraConfiguration(
+        _ configuration: CameraConfiguration,
+        systemReduceMotionEnabled: Bool
+    ) -> CameraConfiguration {
+        var effective = configuration
+        effective.reducesMotion = configuration.reducesMotion || systemReduceMotionEnabled
+        return effective
+    }
+
+    private func makeBlurTextures(
+        sourceTexture: MTLTexture,
+        sourceContentRect: CGRect,
+        outputSize: CGSize
+    ) -> BlurTextureSet? {
+        guard let device,
+              sourceContentRect.width > 0,
+              sourceContentRect.height > 0 else { return nil }
+        let contentWidth = max(1, Int((CGFloat(sourceTexture.width) * sourceContentRect.width).rounded()))
+        let contentHeight = max(1, Int((CGFloat(sourceTexture.height) * sourceContentRect.height).rounded()))
+        let outputLongEdge = Int(max(outputSize.width, outputSize.height))
+        let qualityLongEdge = min(1600, max(1, outputLongEdge))
+        let scale = min(0.4, CGFloat(qualityLongEdge) / CGFloat(max(contentWidth, contentHeight)))
+        let width = max(1, Int((CGFloat(contentWidth) * scale).rounded()))
+        let height = max(1, Int((CGFloat(contentHeight) * scale).rounded()))
+        let size = CGSize(width: width, height: height)
+
+        if blurTextureSize != size
+            || blurReducedTexture == nil
+            || blurHorizontalTexture == nil
+            || blurVerticalTexture == nil {
+            func makeTarget() -> MTLTexture? {
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: width,
+                    height: height,
+                    mipmapped: false
+                )
+                descriptor.storageMode = .private
+                descriptor.usage = [.renderTarget, .shaderRead]
+                return device.makeTexture(descriptor: descriptor)
+            }
+            guard let reduced = makeTarget(),
+                  let horizontal = makeTarget(),
+                  let vertical = makeTarget() else { return nil }
+            blurReducedTexture = reduced
+            blurHorizontalTexture = horizontal
+            blurVerticalTexture = vertical
+            blurTextureSize = size
+        }
+        guard let reduced = blurReducedTexture,
+              let horizontal = blurHorizontalTexture,
+              let vertical = blurVerticalTexture else { return nil }
+        return BlurTextureSet(reduced: reduced, horizontal: horizontal, vertical: vertical, size: size)
+    }
+
+    private func blurParameters(
+        scene: SceneConfiguration,
+        cameraPose: CameraPose,
+        sourceAspect: CGFloat,
+        foreground: SIMD4<Float>,
+        outputSize: CGSize,
+        sourceContentRect: CGRect,
+        blurSize: CGSize,
+        minimumRadius: Float
+    ) -> SIMD4<Float> {
+        let foregroundAspect = sourceAspect * CGFloat(foreground.z) / max(CGFloat(foreground.w), 0.0001)
+        let outputAspect = outputSize.width / max(outputSize.height, 1)
+        var fitSize = CGSize(width: 1, height: 1)
+        if foregroundAspect > outputAspect {
+            fitSize.height = outputAspect / foregroundAspect
+        } else {
+            fitSize.width = foregroundAspect / outputAspect
+        }
+        var contentSize = fitSize
+        let effectiveFitMode: FitMode = (scene.camera.mode == .fullScreen && scene.sceneMode == .screen)
+            || scene.sceneMode == .selectedWindowOnBackground ? .fit : scene.fitMode
+        switch effectiveFitMode {
+        case .fit:
+            break
+        case .fill:
+            contentSize = foregroundAspect > outputAspect
+                ? CGSize(width: foregroundAspect / outputAspect, height: 1)
+                : CGSize(width: 1, height: outputAspect / foregroundAspect)
+        case .smart:
+            let cropFraction = foregroundAspect > outputAspect
+                ? 1 - outputAspect / foregroundAspect
+                : 1 - foregroundAspect / outputAspect
+            if cropFraction <= 0.12 {
+                contentSize = foregroundAspect > outputAspect
+                    ? CGSize(width: foregroundAspect / outputAspect, height: 1)
+                    : CGSize(width: 1, height: outputAspect / foregroundAspect)
+            }
+        case .custom:
+            contentSize = CGSize(
+                width: fitSize.width * CGFloat(scene.placementScale),
+                height: fitSize.height * CGFloat(scene.placementScale)
+            )
+        }
+        let zoom = max(CGFloat(cameraPose.zoom), 0.5)
+        let outputWidth = max(outputSize.width, 1)
+        let outputHeight = max(outputSize.height, 1)
+        let effectRadius = scene.sceneMode == .screen
+            && scene.camera.mode == .smart
+            && scene.blurMode == .background
+            ? max(scene.blurRadius, 40) : scene.blurRadius
+        let effectiveRadius = max(effectRadius, minimumRadius)
+        let radiusX = CGFloat(effectiveRadius) * CGFloat(foreground.z)
+            / (outputWidth * max(contentSize.width, 0.0001) * zoom) * blurSize.width
+        let radiusY = CGFloat(effectiveRadius) * CGFloat(foreground.w)
+            / (outputHeight * max(contentSize.height, 0.0001) * zoom) * blurSize.height
+        let downsampleStepX = sourceContentRect.width / max(blurSize.width, 1)
+        let downsampleStepY = sourceContentRect.height / max(blurSize.height, 1)
+        return SIMD4<Float>(
+            Float(max(radiusX, 0.5)),
+            Float(max(radiusY, 0.5)),
+            Float(downsampleStepX),
+            Float(downsampleStepY)
+        )
+    }
+
+    private func encodeBlurPass(
+        source: MTLTexture,
+        destination: MTLTexture,
+        pipeline: MTLRenderPipelineState,
+        commandBuffer: MTLCommandBuffer,
+        uniforms: inout SceneRenderUniforms
+    ) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = destination
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(source, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SceneRenderUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
+    private func makeConvertedSyphonTexture(
+        from source: MTLTexture,
+        commandBuffer: MTLCommandBuffer,
+        pipeline: MTLRenderPipelineState
+    ) -> MTLTexture? {
+        guard let device else { return nil }
+        let destination: MTLTexture
+        if let cached = syphonConvertedTexture,
+           cached.width == source.width,
+           cached.height == source.height {
+            destination = cached
+        } else {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: source.width,
+                height: source.height,
+                mipmapped: false
+            )
+            descriptor.storageMode = .private
+            descriptor.usage = [.renderTarget, .shaderRead]
+            guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+            syphonConvertedTexture = texture
+            destination = texture
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = destination
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(source, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return destination
+    }
+
+    private func makeOutputBuffer(width: Int, height: Int, colorSpace: OutputColorSpace) -> CVPixelBuffer? {
+        let isHDR = colorSpace.isHDR
+        let requestedSize = CGSize(width: CGFloat(width), height: CGFloat(height))
+        let pixelFormat = isHDR ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA
+        if pool == nil || poolSize != requestedSize || poolPixelFormat != pixelFormat {
+            let ioSurfaceProperties: [String: Any] = isHDR
+                ? [kIOSurfaceContentHeadroom as String: 49.26]
+                : [:]
+            let pixelBufferAttributes: [String: Any] = [
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: ioSurfaceProperties
+            ]
+            let poolAttributes = [kCVPixelBufferPoolMinimumBufferCountKey as String: 3]
+            var newPool: CVPixelBufferPool?
+            let status = CVPixelBufferPoolCreate(
+                kCFAllocatorDefault,
+                poolAttributes as CFDictionary,
+                pixelBufferAttributes as CFDictionary,
+                &newPool
+            )
+            guard status == kCVReturnSuccess, let newPool else { return nil }
+            if let outputPoolFreeBufferObserver {
+                NotificationCenter.default.removeObserver(outputPoolFreeBufferObserver)
+            }
+            pool = newPool
+            poolSize = requestedSize
+            poolPixelFormat = pixelFormat
+            outputBufferAllocationAttributes = [
+                kCVPixelBufferPoolAllocationThresholdKey as String: Self.outputPoolAllocationLimit(
+                    width: width,
+                    height: height,
+                    isHDR: isHDR
+                )
+            ] as CFDictionary
+            outputPoolFreeBufferObserver = NotificationCenter.default.addObserver(
+                forName: Notification.Name(kCVPixelBufferPoolFreeBufferNotification as String),
+                object: newPool,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.renderQueue.async { [weak self] in self?.scheduleRender() }
+            }
+        }
+
+        guard let pool else { return nil }
+        var pixelBuffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+            kCFAllocatorDefault,
+            pool,
+            outputBufferAllocationAttributes,
+            &pixelBuffer
+        ) == kCVReturnSuccess else { return nil }
+        if colorSpace.requiresWideGamut, let pixelBuffer {
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferTransferFunctionKey,
+                isHDR ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_sRGB,
+                .shouldPropagate
+            )
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        }
+        return pixelBuffer
+    }
+
+    private static func outputPoolAllocationLimit(width: Int, height: Int, isHDR: Bool) -> Int {
+        let bytesPerPixel = isHDR ? 8 : 4
+        let bytesPerFrame = max(width * height * bytesPerPixel, 1)
+        let targetPoolBudget = 384 * 1_048_576
+        let budgetLimitedCount = targetPoolBudget / bytesPerFrame
+        return min(6, max(3, budgetLimitedCount))
+    }
+
+    private static func shaderColor(_ color: RGBAColor, colorSpace: OutputColorSpace) -> SIMD4<Float> {
+        guard colorSpace.requiresWideGamut else { return SIMD4(color.red, color.green, color.blue, color.alpha) }
+        func linear(_ value: Float) -> Float {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let r = linear(color.red)
+        let g = linear(color.green)
+        let b = linear(color.blue)
+        let scale: Float = colorSpace.isHDR ? 0.0203 : 1
+        let p3r = (0.82259287 * r + 0.17753395 * g) * scale
+        let p3g = (0.03319951 * r + 0.96678350 * g) * scale
+        let p3b = (0.01708535 * r + 0.07239572 * g + 0.91030148 * b) * scale
+        return SIMD4(p3r, p3g, p3b, color.alpha)
+    }
+
+    private static func gradientParameters(_ gradient: BackgroundGradientConfiguration?) -> SIMD4<Float> {
+        guard let gradient else { return .zero }
+        let angle = Double(gradient.angleDegrees) * .pi / 180
+        let x = Float(cos(angle))
+        let y = Float(sin(angle))
+        return SIMD4(x, y, 0.5 * (abs(x) + abs(y)), 1)
+    }
+
+    private func loadBackgroundTexture(_ bookmark: Data, generation: UInt64) {
+        guard let device, let media = BackgroundMedia(bookmark: bookmark, device: device) else { return }
+        lock.lock()
+        guard generation == backgroundLoadGeneration else {
+            lock.unlock()
+            return
+        }
+        backgroundMedia = media
+        parameters.backgroundTexture = media.staticTexture
+        parameters.revision &+= 1
+        lock.unlock()
+        scheduleRender()
+    }
+
+    private func loadCursorImageTexture(_ bookmark: Data, generation: UInt64) {
+        guard let device, let texture = Self.makeImageTexture(bookmark: bookmark, device: device) else { return }
+        lock.lock()
+        guard generation == cursorImageLoadGeneration else {
+            lock.unlock()
+            return
+        }
+        parameters.cursorImageTexture = texture
+        parameters.revision &+= 1
+        lock.unlock()
+        scheduleRender()
+    }
+
+    private static func makeFallbackBackgroundTexture(device: MTLDevice) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        let pixel: [UInt8] = [0, 0, 0, 255]
+        pixel.withUnsafeBytes { bytes in
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1),
+                mipmapLevel: 0,
+                withBytes: bytes.baseAddress!,
+                bytesPerRow: 4
+            )
+        }
+        return texture
+    }
+
+    private static func makeFallbackCursorTexture(device: MTLDevice) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        let pixel: [UInt8] = [0, 0, 0, 0]
+        pixel.withUnsafeBytes { bytes in
+            texture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: bytes.baseAddress!, bytesPerRow: 4)
+        }
+        return texture
+    }
+
+    private static func makeImageTexture(bookmark: Data, device: MTLDevice) -> MTLTexture? {
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: bookmark,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ),
+        let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1024
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return try? MTKTextureLoader(device: device).newTexture(cgImage: image, options: [.SRGB: false])
+    }
+}
+
+// Keeps the user's security-scoped file open while its frames are used. Frame
+// selection runs on the render queue, so animated media never blocks capture.
+private final class BackgroundMedia {
+    struct Frame {
+        let texture: MTLTexture
+        let lifetime: CVMetalTexture?
+        let pixelBuffer: CVPixelBuffer?
+    }
+
+    let staticTexture: MTLTexture?
+    private let url: URL
+    private let hasSecurityScope: Bool
+    private let device: MTLDevice
+    private let gifSource: CGImageSource?
+    private let gifFrameEnds: [TimeInterval]
+    private let gifDuration: TimeInterval
+    private let videoOutput: AVPlayerItemVideoOutput?
+    private let player: AVPlayer?
+    private var endObserver: NSObjectProtocol?
+    private var lastGIFIndex = 0
+    private var lastTexture: MTLTexture?
+    private var gifTextures: [Int: MTLTexture] = [:]
+    private var gifTextureOrder: [Int] = []
+    private var lastVideoTexture: CVMetalTexture?
+    private var lastVideoBuffer: CVPixelBuffer?
+    private let startedAt = ProcessInfo.processInfo.systemUptime
+
+    var isAnimated: Bool { videoOutput != nil || gifFrameEnds.count > 1 }
+
+    init?(bookmark: Data, device: MTLDevice) {
+        var isStale = false
+        guard let resolvedURL = try? URL(resolvingBookmarkData: bookmark, options: [],
+                                         relativeTo: nil, bookmarkDataIsStale: &isStale) else { return nil }
+        url = resolvedURL
+        hasSecurityScope = resolvedURL.startAccessingSecurityScopedResource()
+        self.device = device
+
+        if UTType(filenameExtension: resolvedURL.pathExtension)?.conforms(to: .movie) == true {
+            let item = AVPlayerItem(url: resolvedURL)
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            item.add(output)
+            videoOutput = output
+            let player = AVPlayer(playerItem: item)
+            player.isMuted = true
+            player.actionAtItemEnd = .none
+            self.player = player
+            gifSource = nil
+            gifFrameEnds = []
+            gifDuration = 0
+            staticTexture = nil
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: nil
+            ) { [weak player] _ in
+                player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                player?.play()
+            }
+            player.play()
+            return
+        }
+
+        guard let source = CGImageSourceCreateWithURL(resolvedURL as CFURL, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard let first = Self.makeTexture(source: source, index: 0, device: device,
+                                           maxDimension: count > 1 ? 1920 : 4096) else { return nil }
+        staticTexture = first
+        lastTexture = first
+        gifTextures[0] = first
+        gifTextureOrder = [0]
+        videoOutput = nil
+        player = nil
+        if count > 1 {
+            gifSource = source
+            var frameEnds: [TimeInterval] = []
+            var elapsed: TimeInterval = 0
+            for index in 0..<count {
+                let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any]
+                let gif = properties?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
+                let delay = (gif?[kCGImagePropertyGIFUnclampedDelayTime as String] as? NSNumber)?.doubleValue
+                    ?? (gif?[kCGImagePropertyGIFDelayTime as String] as? NSNumber)?.doubleValue
+                    ?? 0.1
+                elapsed += max(delay, 0.02)
+                frameEnds.append(elapsed)
+            }
+            gifFrameEnds = frameEnds
+            gifDuration = elapsed
+        } else {
+            gifSource = nil
+            gifFrameEnds = []
+            gifDuration = 0
+        }
+    }
+
+    deinit {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        player?.pause()
+        if hasSecurityScope { url.stopAccessingSecurityScopedResource() }
+    }
+
+    func currentFrame(textureCache: CVMetalTextureCache) -> Frame? {
+        if let output = videoOutput {
+            let time = output.itemTime(forHostTime: CACurrentMediaTime())
+            if let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+                var textureReference: CVMetalTexture?
+                let result = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, textureCache, buffer, nil, .bgra8Unorm,
+                    CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0,
+                    &textureReference
+                )
+                if result == kCVReturnSuccess, let textureReference,
+                   let texture = CVMetalTextureGetTexture(textureReference) {
+                    lastVideoBuffer = buffer
+                    lastVideoTexture = textureReference
+                    return Frame(texture: texture, lifetime: textureReference, pixelBuffer: buffer)
+                }
+            }
+            if let reference = lastVideoTexture, let texture = CVMetalTextureGetTexture(reference) {
+                return Frame(texture: texture, lifetime: reference, pixelBuffer: lastVideoBuffer)
+            }
+            return nil
+        }
+        guard let source = gifSource, gifDuration > 0 else { return nil }
+        let elapsed = (ProcessInfo.processInfo.systemUptime - startedAt)
+            .truncatingRemainder(dividingBy: gifDuration)
+        let index = gifFrameEnds.firstIndex(where: { elapsed < $0 }) ?? 0
+        if index != lastGIFIndex {
+            if let texture = gifTextures[index]
+                ?? Self.makeTexture(source: source, index: index, device: device, maxDimension: 1920) {
+                lastTexture = texture
+                lastGIFIndex = index
+                gifTextures[index] = texture
+                gifTextureOrder.removeAll(where: { $0 == index })
+                gifTextureOrder.append(index)
+                while gifTextureOrder.count > 8 {
+                    gifTextures.removeValue(forKey: gifTextureOrder.removeFirst())
+                }
+            }
+        }
+        return lastTexture.map { Frame(texture: $0, lifetime: nil, pixelBuffer: nil) }
+    }
+
+    private static func makeTexture(source: CGImageSource, index: Int, device: MTLDevice,
+                                    maxDimension: Int) -> MTLTexture? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return nil }
+        return try? MTKTextureLoader(device: device).newTexture(cgImage: image, options: [.SRGB: false])
+    }
+}
+
+private struct SceneRenderUniforms {
+    var aspects: SIMD2<Float>
+    var background: SIMD4<Float>
+    var backgroundSecondary: SIMD4<Float>
+    var backgroundGradient: SIMD4<Float>
+    var camera: SIMD4<Float>
+    var appearance: SIMD4<Float>
+    var windowStyle: SIMD4<Float>
+    var modes: SIMD4<UInt32>
+    var maskCounts: SIMD4<UInt32>
+    var foreground: SIMD4<Float>
+    var sourceContent: SIMD4<Float>
+    var focusRect: SIMD4<Float>
+    var borderColor: SIMD4<Float>
+    var safety: SIMD4<UInt32>
+    var cursor: SIMD4<Float>
+    var cursorColor: SIMD4<Float>
+    var click: SIMD4<Float>
+    var clickColor: SIMD4<Float>
+    var cursorOptions: SIMD4<Float>
+    var clickOptions: SIMD4<Float>
+    var clickPosition: SIMD4<Float>
+    var placement: SIMD4<Float>
+    var colorSpace: SIMD4<Float>
+    var blur: SIMD4<Float>
+    var alwaysBlur: SIMD4<UInt32>
+}

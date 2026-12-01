@@ -1,0 +1,143 @@
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000000000000000000001 /* ScreenMotionLabApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* ScreenMotionLabApp.swift */; };
+		A10000000000000000000002 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* AppModel.swift */; };
+		A10000000000000000000003 /* ScreenCaptureController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* ScreenCaptureController.swift */; };
+		A10000000000000000000004 /* CapturedFrameBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* CapturedFrameBuffer.swift */; };
+		A10000000000000000000005 /* MetalPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005 /* MetalPreviewView.swift */; };
+		A10000000000000000000006 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* DashboardView.swift */; };
+		A10000000000000000000007 /* PreviewWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007 /* PreviewWindowView.swift */; };
+		A10000000000000000000008 /* PreviewShaders.metal in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000008 /* PreviewShaders.metal */; };
+		A10000000000000000000009 /* SceneConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010 /* SceneConfiguration.swift */; };
+		A1000000000000000000000A /* ConfigurationStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* ConfigurationStore.swift */; };
+		A1000000000000000000000B /* WindowCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* WindowCatalog.swift */; };
+		A1000000000000000000000C /* SceneRenderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* SceneRenderEngine.swift */; };
+		A1000000000000000000000D /* RecordingOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000014 /* RecordingOutput.swift */; };
+		A1000000000000000000000E /* AudioInputDescriptor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000015 /* AudioInputDescriptor.swift */; };
+		A1000000000000000000000F /* Syphon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B20000000000000000000001 /* Syphon.framework */; };
+		A10000000000000000000010 /* Syphon.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = B20000000000000000000001 /* Syphon.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy,); }; };
+		A10000000000000000000011 /* SyphonOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000017 /* SyphonOutput.swift */; };
+		A10000000000000000000012 /* CameraDirector.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000018 /* CameraDirector.swift */; };
+		A10000000000000000000013 /* OBSWebSocketClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000019 /* OBSWebSocketClient.swift */; };
+		A10000000000000000000014 /* VirtualCameraOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000020 /* VirtualCameraOutput.swift */; };
+		A10000000000000000000015 /* CameraExtensionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000021 /* CameraExtensionManager.swift */; };
+		A10000000000000000000016 /* ScreenMotionLab.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000022 /* ScreenMotionLab.xcassets */; };
+		A10000000000000000000017 /* OBSSystemAudioBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000023 /* OBSSystemAudioBridge.swift */; };
+		C10000000000000000000001 /* ScreenMotionCameraProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000001 /* ScreenMotionCameraProvider.swift */; };
+		C10000000000000000000002 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000002 /* main.swift */; };
+		C10000000000000000000003 /* ScreenMotionLabCamera.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = C20000000000000000000004 /* ScreenMotionLabCamera.systemextension */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy,); }; };
+/* End PBXBuildFile section */
+
+/* Camera extension and virtual-camera output files */
+
+/* Begin PBXFileReference section */
+		A20000000000000000000001 /* ScreenMotionLabApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenMotionLabApp.swift; sourceTree = "<group>"; };
+		A20000000000000000000002 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		A20000000000000000000003 /* ScreenCaptureController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureController.swift; sourceTree = "<group>"; };
+		A20000000000000000000004 /* CapturedFrameBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CapturedFrameBuffer.swift; sourceTree = "<group>"; };
+		A20000000000000000000005 /* MetalPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalPreviewView.swift; sourceTree = "<group>"; };
+		A20000000000000000000006 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
+		A20000000000000000000007 /* PreviewWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewWindowView.swift; sourceTree = "<group>"; };
+		A20000000000000000000008 /* PreviewShaders.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = PreviewShaders.metal; sourceTree = "<group>"; };
+		A20000000000000000000009 /* ScreenMotionLab.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScreenMotionLab.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000010 /* SceneConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneConfiguration.swift; sourceTree = "<group>"; };
+		A20000000000000000000011 /* ConfigurationStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigurationStore.swift; sourceTree = "<group>"; };
+		A20000000000000000000012 /* WindowCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowCatalog.swift; sourceTree = "<group>"; };
+		A20000000000000000000013 /* SceneRenderEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneRenderEngine.swift; sourceTree = "<group>"; };
+		A20000000000000000000014 /* RecordingOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingOutput.swift; sourceTree = "<group>"; };
+		A20000000000000000000015 /* AudioInputDescriptor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioInputDescriptor.swift; sourceTree = "<group>"; };
+		A20000000000000000000017 /* SyphonOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyphonOutput.swift; sourceTree = "<group>"; };
+		A20000000000000000000018 /* CameraDirector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraDirector.swift; sourceTree = "<group>"; };
+		A20000000000000000000019 /* OBSWebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OBSWebSocketClient.swift; sourceTree = "<group>"; };
+		A20000000000000000000020 /* VirtualCameraOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualCameraOutput.swift; sourceTree = "<group>"; };
+		A20000000000000000000021 /* CameraExtensionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraExtensionManager.swift; sourceTree = "<group>"; };
+		A20000000000000000000022 /* ScreenMotionLab.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = ScreenMotionLab.xcassets; sourceTree = "<group>"; };
+		A20000000000000000000023 /* OBSSystemAudioBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OBSSystemAudioBridge.swift; sourceTree = "<group>"; };
+		C20000000000000000000001 /* ScreenMotionCameraProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenMotionCameraProvider.swift; sourceTree = "<group>"; };
+		C20000000000000000000002 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		C20000000000000000000003 /* CameraExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CameraExtension.entitlements; sourceTree = "<group>"; };
+		C20000000000000000000004 /* ScreenMotionLabCamera.systemextension */ = {isa = PBXFileReference; explicitFileType = wrapper.systemextension; includeInIndex = 0; path = ScreenMotionLabCamera.systemextension; sourceTree = BUILT_PRODUCTS_DIR; };
+		C20000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Virtual camera extension product and sources */
+
+/* Begin PBXFrameworksBuildPhase section */
+	A30000000000000000000001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A1000000000000000000000F /* Syphon.framework in Frameworks */,); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A40000000000000000000001 = {isa = PBXGroup; children = (A40000000000000000000002 /* App */, A40000000000000000000003 /* Capture */, A40000000000000000000004 /* Rendering */, A40000000000000000000005 /* UI */, A40000000000000000000007 /* Output */, C40000000000000000000001 /* Camera Extension */, A40000000000000000000006 /* Products */,); sourceTree = "<group>"; };
+		A40000000000000000000002 /* App */ = {isa = PBXGroup; children = (A20000000000000000000001 /* ScreenMotionLabApp.swift */, A20000000000000000000002 /* AppModel.swift */, A20000000000000000000010 /* SceneConfiguration.swift */, A20000000000000000000011 /* ConfigurationStore.swift */, A20000000000000000000022 /* ScreenMotionLab.xcassets */,); path = App; sourceTree = "<group>"; };
+		A40000000000000000000003 /* Capture */ = {isa = PBXGroup; children = (A20000000000000000000003 /* ScreenCaptureController.swift */, A20000000000000000000004 /* CapturedFrameBuffer.swift */, A20000000000000000000012 /* WindowCatalog.swift */); path = Capture; sourceTree = "<group>"; };
+		A40000000000000000000004 /* Rendering */ = {isa = PBXGroup; children = (A20000000000000000000005 /* MetalPreviewView.swift */, A20000000000000000000008 /* PreviewShaders.metal */, A20000000000000000000013 /* SceneRenderEngine.swift */, A20000000000000000000018 /* CameraDirector.swift */); path = Rendering; sourceTree = "<group>"; };
+		A40000000000000000000005 /* UI */ = {isa = PBXGroup; children = (A20000000000000000000006 /* DashboardView.swift */, A20000000000000000000007 /* PreviewWindowView.swift */); path = UI; sourceTree = "<group>"; };
+		A40000000000000000000006 /* Products */ = {isa = PBXGroup; children = (A20000000000000000000009 /* ScreenMotionLab.app */, C20000000000000000000004 /* ScreenMotionLabCamera.systemextension */); name = Products; sourceTree = "<group>"; };
+		A40000000000000000000007 /* Output */ = {isa = PBXGroup; children = (A20000000000000000000014 /* RecordingOutput.swift */, A20000000000000000000015 /* AudioInputDescriptor.swift */, A20000000000000000000017 /* SyphonOutput.swift */, A20000000000000000000019 /* OBSWebSocketClient.swift */, A20000000000000000000020 /* VirtualCameraOutput.swift */, A20000000000000000000021 /* CameraExtensionManager.swift */, A20000000000000000000023 /* OBSSystemAudioBridge.swift */); path = Output; sourceTree = "<group>"; };
+		C40000000000000000000001 /* Camera Extension */ = {isa = PBXGroup; children = (C20000000000000000000001 /* ScreenMotionCameraProvider.swift */, C20000000000000000000002 /* main.swift */, C20000000000000000000003 /* CameraExtension.entitlements */, C20000000000000000000005 /* Info.plist */,); path = CameraExtension; sourceTree = "<group>"; };
+/* End PBXGroup section */
+
+
+/* Begin PBXNativeTarget section */
+		A50000000000000000000001 /* ScreenMotionLab */ = {isa = PBXNativeTarget; buildConfigurationList = A90000000000000000000002 /* Build configuration list for PBXNativeTarget "ScreenMotionLab" */; buildPhases = (A30000000000000000000002 /* Sources */, A30000000000000000000001 /* Frameworks */, A30000000000000000000003 /* Resources */, A30000000000000000000004 /* Embed Frameworks */, C30000000000000000000001 /* Embed System Extensions */,); buildRules = (); dependencies = (C50000000000000000000001 /* Camera Extension */,); name = ScreenMotionLab; productName = ScreenMotionLab; productReference = A20000000000000000000009 /* ScreenMotionLab.app */; productType = "com.apple.product-type.application"; };
+		C50000000000000000000002 /* ScreenMotionLabCamera */ = {isa = PBXNativeTarget; buildConfigurationList = C90000000000000000000001 /* Build configuration list for PBXNativeTarget \"ScreenMotionLabCamera\" */; buildPhases = (C30000000000000000000003 /* Camera Extension Sources */, C30000000000000000000004 /* Camera Extension Frameworks */, C30000000000000000000005 /* Camera Extension Resources */,); buildRules = (); dependencies = (); name = ScreenMotionLabCamera; productName = ScreenMotionLabCamera; productReference = C20000000000000000000004 /* ScreenMotionLabCamera.systemextension */; productType = "com.apple.product-type.system-extension"; };
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A60000000000000000000001 /* Project object */ = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 1600; ORGANIZATIONNAME = "Screen Motion Lab"; TargetAttributes = {A50000000000000000000001 = {CreatedOnToolsVersion = 16.0; }; C50000000000000000000002 = {CreatedOnToolsVersion = 16.0; }; }; }; buildConfigurationList = A90000000000000000000001 /* Build configuration list for PBXProject "ScreenMotionLab" */; compatibilityVersion = "Xcode 15.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base,); mainGroup = A40000000000000000000001; productRefGroup = A40000000000000000000006 /* Products */; projectDirPath = ""; projectRoot = ""; targets = (A50000000000000000000001 /* ScreenMotionLab */, C50000000000000000000002 /* ScreenMotionLabCamera */); };
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A30000000000000000000002 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001 /* ScreenMotionLabApp.swift in Sources */, A10000000000000000000002 /* AppModel.swift in Sources */, A10000000000000000000003 /* ScreenCaptureController.swift in Sources */, A10000000000000000000004 /* CapturedFrameBuffer.swift in Sources */, A10000000000000000000005 /* MetalPreviewView.swift in Sources */, A10000000000000000000006 /* DashboardView.swift in Sources */, A10000000000000000000007 /* PreviewWindowView.swift in Sources */, A10000000000000000000008 /* PreviewShaders.metal in Sources */, A10000000000000000000009 /* SceneConfiguration.swift in Sources */, A1000000000000000000000A /* ConfigurationStore.swift in Sources */, A1000000000000000000000B /* WindowCatalog.swift in Sources */, A1000000000000000000000C /* SceneRenderEngine.swift in Sources */, A1000000000000000000000D /* RecordingOutput.swift in Sources */, A1000000000000000000000E /* AudioInputDescriptor.swift in Sources */, A10000000000000000000011 /* SyphonOutput.swift in Sources */, A10000000000000000000012 /* CameraDirector.swift in Sources */, A10000000000000000000013 /* OBSWebSocketClient.swift in Sources */, A10000000000000000000014 /* VirtualCameraOutput.swift in Sources */, A10000000000000000000015 /* CameraExtensionManager.swift in Sources */, A10000000000000000000017 /* OBSSystemAudioBridge.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Virtual camera source phases */
+		C30000000000000000000003 /* Camera Extension Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C10000000000000000000001 /* ScreenMotionCameraProvider.swift in Sources */, C10000000000000000000002 /* main.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		C30000000000000000000004 /* Camera Extension Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		C30000000000000000000005 /* Camera Extension Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+
+/* Begin PBXResourcesBuildPhase section */
+		A30000000000000000000003 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000016 /* ScreenMotionLab.xcassets in Resources */,); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A30000000000000000000004 /* Embed Frameworks */ = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 10; files = (A10000000000000000000010 /* Syphon.framework in Embed Frameworks */,); name = "Embed Frameworks"; runOnlyForDeploymentPostprocessing = 0; };
+		C30000000000000000000001 /* Embed System Extensions */ = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 16; files = (C10000000000000000000003 /* ScreenMotionLabCamera.systemextension in Embed System Extensions */,); name = "Embed System Extensions"; runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXContainerItemProxy section */
+		C60000000000000000000001 /* Camera Extension target proxy */ = {isa = PBXContainerItemProxy; containerPortal = A60000000000000000000001 /* Project object */; proxyType = 1; remoteGlobalIDString = C50000000000000000000002; remoteInfo = ScreenMotionLabCamera; };
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXReferenceProxy section */
+		B20000000000000000000001 /* Syphon.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; path = build/SyphonDerived/Build/Products/Debug/Syphon.framework; sourceTree = SOURCE_ROOT; };
+/* End PBXReferenceProxy section */
+
+/* Begin PBXTargetDependency section */
+		C50000000000000000000001 /* Camera Extension */ = {isa = PBXTargetDependency; target = C50000000000000000000002 /* ScreenMotionLabCamera */; targetProxy = C60000000000000000000001 /* Camera Extension target proxy */; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AB0000000000000000000001 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; CLANG_WARN_DOCUMENTATION_COMMENTS = YES; CLANG_WARN_EMPTY_BODY = YES; CLANG_WARN_INFINITE_RECURSION = YES; CLANG_WARN_UNREACHABLE_CODE = YES; MACOSX_DEPLOYMENT_TARGET = 15.0; SDKROOT = macosx; SWIFT_VERSION = 5.0; }; name = Debug; };
+		AB0000000000000000000002 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_WARN_DOCUMENTATION_COMMENTS = YES; MACOSX_DEPLOYMENT_TARGET = 15.0; SDKROOT = macosx; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_OPTIMIZATION_LEVEL = "-O"; SWIFT_VERSION = 5.0; }; name = Release; };
+		AB0000000000000000000003 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ARCHS = arm64; CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0.0; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_ENTITLEMENTS = App/ScreenMotionLab.entitlements; CODE_SIGNING_ALLOWED = YES; CODE_SIGN_IDENTITY = "-"; ENABLE_APP_SANDBOX = NO; FRAMEWORK_SEARCH_PATHS = "$(inherited) $(PROJECT_DIR)/build/SyphonDerived/Build/Products/Debug"; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks"; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video"; INFOPLIST_KEY_NSScreenCaptureUsageDescription = "Screen Motion Lab captures the screen or window you select to create a live video output."; INFOPLIST_KEY_NSMicrophoneUsageDescription = "Screen Motion Lab uses the microphone only when you enable microphone audio in the output."; INFOPLIST_KEY_NSAudioCaptureUsageDescription = "Screen Motion Lab captures system playback only when you enable system audio for OBS."; MACOSX_DEPLOYMENT_TARGET = 15.0; PRODUCT_BUNDLE_IDENTIFIER = com.screenmotionlab.app; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; }; name = Debug; };
+		AB0000000000000000000004 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ARCHS = arm64; CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0.0; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_ENTITLEMENTS = App/ScreenMotionLab.entitlements; CODE_SIGNING_ALLOWED = YES; CODE_SIGN_IDENTITY = "-"; ENABLE_APP_SANDBOX = NO; FRAMEWORK_SEARCH_PATHS = "$(inherited) $(PROJECT_DIR)/build/SyphonDerived/Build/Products/Debug"; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks"; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.video"; INFOPLIST_KEY_NSScreenCaptureUsageDescription = "Screen Motion Lab captures the screen or window you select to create a live video output."; INFOPLIST_KEY_NSMicrophoneUsageDescription = "Screen Motion Lab uses the microphone only when you enable microphone audio in the output."; INFOPLIST_KEY_NSAudioCaptureUsageDescription = "Screen Motion Lab captures system playback only when you enable system audio for OBS."; MACOSX_DEPLOYMENT_TARGET = 15.0; PRODUCT_BUNDLE_IDENTIFIER = com.screenmotionlab.app; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; }; name = Release; };
+		C70000000000000000000001 /* Camera Extension Debug */ = {isa = XCBuildConfiguration; buildSettings = {ARCHS = arm64; CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0.0; CODE_SIGN_ENTITLEMENTS = CameraExtension/CameraExtension.entitlements; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = CameraExtension/Info.plist; MACOSX_DEPLOYMENT_TARGET = 12.3; PRODUCT_BUNDLE_IDENTIFIER = com.screenmotionlab.app.CameraExtension; PRODUCT_NAME = ScreenMotionLabCamera; SKIP_INSTALL = YES; SWIFT_VERSION = 5.0; }; name = Debug; };
+		C70000000000000000000002 /* Camera Extension Release */ = {isa = XCBuildConfiguration; buildSettings = {ARCHS = arm64; CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0.0; CODE_SIGN_ENTITLEMENTS = CameraExtension/CameraExtension.entitlements; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = CameraExtension/Info.plist; MACOSX_DEPLOYMENT_TARGET = 12.3; PRODUCT_BUNDLE_IDENTIFIER = com.screenmotionlab.app.CameraExtension; PRODUCT_NAME = ScreenMotionLabCamera; SKIP_INSTALL = YES; SWIFT_VERSION = 5.0; }; name = Release; };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A90000000000000000000001 /* Build configuration list for PBXProject "ScreenMotionLab" */ = {isa = XCConfigurationList; buildConfigurations = (AB0000000000000000000001 /* Debug */, AB0000000000000000000002 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A90000000000000000000002 /* Build configuration list for PBXNativeTarget "ScreenMotionLab" */ = {isa = XCConfigurationList; buildConfigurations = (AB0000000000000000000003 /* Debug */, AB0000000000000000000004 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		C90000000000000000000001 /* Build configuration list for PBXNativeTarget "ScreenMotionLabCamera" */ = {isa = XCConfigurationList; buildConfigurations = (C70000000000000000000001 /* Camera Extension Debug */, C70000000000000000000002 /* Camera Extension Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+
+	};
+	rootObject = A60000000000000000000001 /* Project object */;
+}
