@@ -1,5 +1,161 @@
 import Foundation
 
+enum OverlayAnchor: String, CaseIterable, Codable, Identifiable {
+    case topLeft, topCenter, topRight, middleLeft, middleRight, bottomLeft, bottomCenter, bottomRight
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .topLeft: "Top left"
+        case .topCenter: "Top center"
+        case .topRight: "Top right"
+        case .middleLeft: "Left center"
+        case .middleRight: "Right center"
+        case .bottomLeft: "Bottom left"
+        case .bottomCenter: "Bottom center"
+        case .bottomRight: "Bottom right"
+        }
+    }
+    var normalizedPoint: CGPoint {
+        let x: CGFloat = switch self {
+        case .topLeft, .middleLeft, .bottomLeft: 0
+        case .topCenter, .bottomCenter: 0.5
+        case .topRight, .middleRight, .bottomRight: 1
+        }
+        let y: CGFloat = switch self {
+        case .topLeft, .topCenter, .topRight: 0
+        case .middleLeft, .middleRight: 0.5
+        case .bottomLeft, .bottomCenter, .bottomRight: 1
+        }
+        return CGPoint(x: x, y: y)
+    }
+}
+
+enum WebcamShape: String, CaseIterable, Codable, Identifiable {
+    case original, square, rounded, circle, star
+    var id: String { rawValue }
+    var title: String { self == .original ? "Original" : rawValue.capitalized }
+    var shaderValue: UInt32 {
+        switch self {
+        case .original: 0
+        case .square: 0
+        case .rounded: 1
+        case .circle: 2
+        case .star: 3
+        }
+    }
+}
+
+struct WebcamConfiguration: Codable, Equatable {
+    var enabled = false
+    var deviceID: String?
+    var anchor: OverlayAnchor = .bottomRight
+    // Optional so existing local profiles keep decoding after free placement was added.
+    var positionXPreference: Float?
+    var positionYPreference: Float?
+    var shape: WebcamShape = .original
+    var maximumWidth: Float = 0.27
+    var minimumWidthPreference: Float?
+    // Optional preferences preserve profiles created by earlier local builds.
+    var adaptsSizePreference: Bool?
+    var isBlurredPreference: Bool?
+    var cropLeftPreference: Float?
+    var cropRightPreference: Float?
+    var cropTopPreference: Float?
+    var cropBottomPreference: Float?
+    var zoom: Float = 1
+    var focusX: Float = 0.5
+    var focusY: Float = 0.45
+    var faceGuideEnabled = true
+
+    var minimumWidth: Float {
+        get { minimumWidthPreference ?? 0.12 }
+        set { minimumWidthPreference = newValue }
+    }
+
+    var adaptsSize: Bool {
+        get { adaptsSizePreference ?? true }
+        set { adaptsSizePreference = newValue }
+    }
+    var isBlurred: Bool {
+        get { isBlurredPreference ?? false }
+        set { isBlurredPreference = newValue }
+    }
+    var cropLeft: Float {
+        get { cropLeftPreference ?? 0 }
+        set { cropLeftPreference = newValue }
+    }
+    var cropRight: Float {
+        get { cropRightPreference ?? 0 }
+        set { cropRightPreference = newValue }
+    }
+    var cropTop: Float {
+        get { cropTopPreference ?? 0 }
+        set { cropTopPreference = newValue }
+    }
+    var cropBottom: Float {
+        get { cropBottomPreference ?? 0 }
+        set { cropBottomPreference = newValue }
+    }
+
+    var position: CGPoint {
+        CGPoint(x: CGFloat(positionXPreference ?? Float(anchor.normalizedPoint.x)),
+                y: CGFloat(positionYPreference ?? Float(anchor.normalizedPoint.y)))
+    }
+
+    mutating func place(at point: CGPoint) {
+        positionXPreference = Float(min(max(point.x, 0), 1))
+        positionYPreference = Float(min(max(point.y, 0), 1))
+    }
+
+    func sourceCrop(cameraAspect: CGFloat) -> CGRect {
+        let base = CGRect(x: CGFloat(cropLeft), y: CGFloat(cropTop),
+                          width: 1 - CGFloat(cropLeft + cropRight),
+                          height: 1 - CGFloat(cropTop + cropBottom))
+        let baseAspect = cameraAspect * base.width / max(base.height, 0.1)
+        let fitWidth = shape == .original ? CGFloat(1) : min(1, 1 / max(baseAspect, 0.1))
+        let fitHeight = shape == .original ? CGFloat(1) : min(1, baseAspect)
+        let cropWidth = base.width * fitWidth / CGFloat(zoom)
+        let cropHeight = base.height * fitHeight / CGFloat(zoom)
+        return CGRect(x: min(max(CGFloat(focusX) - cropWidth / 2, base.minX), base.maxX - cropWidth),
+                      y: min(max(CGFloat(focusY) - cropHeight / 2, base.minY), base.maxY - cropHeight),
+                      width: cropWidth, height: cropHeight)
+    }
+}
+
+struct WebOverlayConfiguration: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var name = "Chat"
+    var url = ""
+    var enabled = true
+    var anchor: OverlayAnchor = .topRight
+    var width: Float = 0.22
+    var height: Float = 0.38
+    var allowsOverlap = false
+    // Optional coordinates keep browser sources from older local profiles decodable.
+    var positionXPreference: Float?
+    var positionYPreference: Float?
+
+    var frameRect: CGRect {
+        let size = CGSize(width: CGFloat(width), height: CGFloat(height))
+        let anchorPoint = anchor.normalizedPoint
+        let margin: CGFloat = 0.025
+        let anchoredX = anchorPoint.x == 0 ? margin
+            : (anchorPoint.x == 1 ? 1 - size.width - margin : (1 - size.width) / 2)
+        let anchoredY = anchorPoint.y == 0 ? margin
+            : (anchorPoint.y == 1 ? 1 - size.height - margin : (1 - size.height) / 2)
+        let centerX = CGFloat(positionXPreference ?? Float(anchoredX + size.width / 2))
+        let centerY = CGFloat(positionYPreference ?? Float(anchoredY + size.height / 2))
+        return CGRect(x: min(max(centerX - size.width / 2, margin), 1 - margin - size.width),
+                      y: min(max(centerY - size.height / 2, margin), 1 - margin - size.height),
+                      width: size.width, height: size.height)
+    }
+
+    mutating func place(center: CGPoint) {
+        positionXPreference = Float(center.x)
+        positionYPreference = Float(center.y)
+    }
+}
+
 enum SceneMode: String, CaseIterable, Codable, Identifiable {
     case screen
     case selectedWindowOnBackground
@@ -740,6 +896,10 @@ struct ApplicationCameraRule: Codable, Equatable, Identifiable {
 struct SceneConfiguration: Codable, Equatable {
     var schemaVersion = 1
     var sceneMode: SceneMode = .screen
+    // Optional fields keep profiles written before live overlays decodable.
+    var webcamConfiguration: WebcamConfiguration?
+    var webcamOnlyPreference: Bool?
+    var webOverlayConfigurations: [WebOverlayConfiguration]?
     var blurMode: BlurMode = .off
     var fitMode: FitMode = .fit
     var outputWidth = 1920
@@ -769,6 +929,7 @@ struct SceneConfiguration: Codable, Equatable {
     var windowCompositionPositionXPreference: Float?
     var windowCompositionPositionYPreference: Float?
     var windowCompositionPaddingPreference: Float?
+    var frameCornerRadiusPreference: Float?
     // Optional custom placement values keep existing profile documents compatible.
     var placementScalePreference: Float?
     var placementPositionXPreference: Float?
@@ -798,6 +959,19 @@ struct SceneConfiguration: Codable, Equatable {
     var adaptsQualityToThermalState = true
 
     static let standard = SceneConfiguration()
+
+    var webcam: WebcamConfiguration {
+        get { webcamConfiguration ?? WebcamConfiguration() }
+        set { webcamConfiguration = newValue }
+    }
+    var webcamOnly: Bool {
+        get { webcamOnlyPreference ?? false }
+        set { webcamOnlyPreference = newValue }
+    }
+    var webOverlays: [WebOverlayConfiguration] {
+        get { webOverlayConfigurations ?? [] }
+        set { webOverlayConfigurations = newValue }
+    }
 
     var cursor: CursorConfiguration {
         cursorConfiguration ?? CursorConfiguration(
@@ -867,8 +1041,44 @@ struct SceneConfiguration: Codable, Equatable {
         get { placementPositionYPreference ?? 0.5 }
         set { placementPositionYPreference = newValue }
     }
+    var frameCornerRadius: Float {
+        get { frameCornerRadiusPreference ?? 0 }
+        set { frameCornerRadiusPreference = newValue }
+    }
 
     mutating func normalize() {
+        if var webcamConfiguration {
+            let maximumCanvasWidth = min(0.6, 0.82 * Float(outputHeight) / Float(max(outputWidth, 1)))
+            webcamConfiguration.maximumWidth = min(max(webcamConfiguration.maximumWidth, 0.08), maximumCanvasWidth)
+            webcamConfiguration.minimumWidth = min(max(webcamConfiguration.minimumWidth, 0.05), webcamConfiguration.maximumWidth)
+            webcamConfiguration.cropLeft = min(max(webcamConfiguration.cropLeft, 0), 0.45)
+            webcamConfiguration.cropRight = min(max(webcamConfiguration.cropRight, 0), 0.45)
+            webcamConfiguration.cropTop = min(max(webcamConfiguration.cropTop, 0), 0.45)
+            webcamConfiguration.cropBottom = min(max(webcamConfiguration.cropBottom, 0), 0.45)
+            webcamConfiguration.zoom = min(max(webcamConfiguration.zoom, 1), 4)
+            webcamConfiguration.focusX = min(max(webcamConfiguration.focusX, 0), 1)
+            webcamConfiguration.focusY = min(max(webcamConfiguration.focusY, 0), 1)
+            if let x = webcamConfiguration.positionXPreference {
+                webcamConfiguration.positionXPreference = min(max(x, 0), 1)
+            }
+            if let y = webcamConfiguration.positionYPreference {
+                webcamConfiguration.positionYPreference = min(max(y, 0), 1)
+            }
+            self.webcamConfiguration = webcamConfiguration
+        }
+        frameCornerRadius = min(max(frameCornerRadius, 0), 120)
+        webOverlayConfigurations = webOverlayConfigurations?.prefix(8).map { overlay in
+            var overlay = overlay
+            overlay.width = min(max(overlay.width, 0.08), 0.8)
+            overlay.height = min(max(overlay.height, 0.08), 0.8)
+            if let x = overlay.positionXPreference {
+                overlay.positionXPreference = min(max(x, 0), 1)
+            }
+            if let y = overlay.positionYPreference {
+                overlay.positionYPreference = min(max(y, 0), 1)
+            }
+            return overlay
+        }
         outputWidth = min(max(outputWidth, 640), 7680)
         outputHeight = min(max(outputHeight, 360), 4320)
         outputFramesPerSecond = [24, 25, 30, 50, 60, 120].min {
@@ -893,7 +1103,7 @@ struct SceneConfiguration: Codable, Equatable {
             self.windowOpacityPreference = min(max(windowOpacityPreference, 0), 1)
         }
         if let windowCompositionScalePreference {
-            self.windowCompositionScalePreference = min(max(windowCompositionScalePreference, 0.25), 4)
+            self.windowCompositionScalePreference = min(max(windowCompositionScalePreference, 0.25), 1)
         }
         if let windowCompositionPositionXPreference {
             self.windowCompositionPositionXPreference = min(max(windowCompositionPositionXPreference, 0), 1)

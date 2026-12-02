@@ -30,11 +30,13 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
     case toggleCursorFollowing
     case toggleBackgroundBlur
     case toggleEntireFrameBlur
+    case toggleWebcam
+    case toggleWebcamBlur
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .startCapture: "Choose capture source"
+        case .startCapture: "Start capture"
         case .stopCapture: "Stop capture"
         case .pauseCamera: "Pause automatic camera"
         case .resumeCamera: "Resume automatic camera"
@@ -54,6 +56,8 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
         case .toggleCursorFollowing: "Toggle cursor following"
         case .toggleBackgroundBlur: "Toggle background blur"
         case .toggleEntireFrameBlur: "Toggle entire frame blur"
+        case .toggleWebcam: "Toggle webcam"
+        case .toggleWebcamBlur: "Toggle webcam blur"
         }
     }
 }
@@ -103,7 +107,9 @@ struct GlobalShortcut: Codable, Equatable, Identifiable {
         .init(action: .toggleAllDisplays, keyCode: 2, modifiers: ShortcutModifier.standard),
         .init(action: .toggleCursorFollowing, keyCode: 17, modifiers: ShortcutModifier.standard),
         .init(action: .toggleBackgroundBlur, keyCode: 11, modifiers: ShortcutModifier.standard),
-        .init(action: .toggleEntireFrameBlur, keyCode: 14, modifiers: ShortcutModifier.standard)
+        .init(action: .toggleEntireFrameBlur, keyCode: 14, modifiers: ShortcutModifier.standard),
+        .init(action: .toggleWebcam, keyCode: 47, modifiers: ShortcutModifier.standard),
+        .init(action: .toggleWebcamBlur, keyCode: 43, modifiers: ShortcutModifier.standard)
     ]
 }
 
@@ -364,7 +370,7 @@ final class AppModel: ObservableObject {
     private var didRequestFullScreenRecordingPermissionThisLaunch = false
     @Published private(set) var clickMonitoringActive = false
     @Published private(set) var diagnosticEntries: [DiagnosticEntry] = []
-    @Published var automaticallyStartCapture = UserDefaults.standard.bool(forKey: "screenMotionLab.automaticallyStartCapture") {
+    @Published var automaticallyStartCapture = (UserDefaults.standard.object(forKey: "screenMotionLab.automaticallyStartCapture") as? Bool) ?? true {
         didSet { UserDefaults.standard.set(automaticallyStartCapture, forKey: "screenMotionLab.automaticallyStartCapture") }
     }
     @Published private(set) var loginItemStatus = SMAppService.mainApp.status
@@ -383,6 +389,7 @@ final class AppModel: ObservableObject {
 
     let frameBuffer = CapturedFrameBuffer()
     let outputFrameBuffer = CapturedFrameBuffer()
+    let liveOverlaySources = LiveOverlaySources()
     let configurationStore: ConfigurationStore
     let obsWebSocketClient: OBSWebSocketClient
     let obsSystemAudioBridge: OBSSystemAudioBridge
@@ -390,6 +397,7 @@ final class AppModel: ObservableObject {
     private let captureOperationGate = AsyncOperationGate()
 
     private var captureController: ScreenCaptureController!
+    private var webcamOnlyCaptureActive = false
     private var didHandleApplicationStartup = false
     private var renderEngine: SceneRenderEngine!
     private var recordingOutput: RecordingOutput!
@@ -472,6 +480,7 @@ final class AppModel: ObservableObject {
     private let audioHardwareListenerQueue = DispatchQueue(label: "com.screenmotionlab.audio-hardware-events", qos: .utility)
     private var audioHardwareListenerRegistrations: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var selectedCaptureFilter: SCContentFilter?
+    private var screenFilterBeforeWebcamOnly: SCContentFilter?
     private var captureSourceGeneration: UInt64 = 0
     private var captureSourceTransitionTask: Task<Void, Never>?
     private var captureSourceTransitionGeneration: UInt64 = 0
@@ -541,6 +550,7 @@ final class AppModel: ObservableObject {
     }
 
     private func performShutdown() async {
+        liveOverlaySources.stop()
         captureSourceGeneration &+= 1
         windowCatalogRequestGeneration &+= 1
         captureSourceTransitionGeneration &+= 1
@@ -942,6 +952,39 @@ final class AppModel: ObservableObject {
         refreshScreenCapturePermission()
         refreshAvailableDisplays()
         renderEngine = SceneRenderEngine(sourceFrames: frameBuffer, outputFrames: outputFrameBuffer)
+        renderEngine.setLiveOverlaySources(liveOverlaySources)
+        liveOverlaySources.onContentChanged = { [weak renderEngine = renderEngine] in
+            renderEngine?.requestLiveOverlayRender()
+        }
+        liveOverlaySources.onCameraFrame = { [weak self] frame in
+            Task { @MainActor [weak self] in
+                guard let self, self.webcamOnlyCaptureActive, !self.isShuttingDown else { return }
+                self.frameBuffer.publish(frame)
+                if !self.hasActiveStream {
+                    self.hasActiveStream = true
+                    self.status = .live
+                    self.renderEngine.setCaptureActive(true)
+                    self.startPerformanceMonitoring()
+                }
+                let size = "\(CVPixelBufferGetWidth(frame)) × \(CVPixelBufferGetHeight(frame))"
+                if self.sourceSize != size { self.sourceSize = size }
+            }
+        }
+        liveOverlaySources.onCameraAccessDenied = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.errorMessage = "Allow camera access in macOS System Settings to use the webcam."
+                if self.webcamOnlyCaptureActive { self.status = .failed }
+            }
+        }
+        liveOverlaySources.onCameraUnavailable = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.errorMessage = "No camera is available. Connect a webcam or select a different camera."
+                if self.webcamOnlyCaptureActive { self.status = .failed }
+            }
+        }
+        liveOverlaySources.configure(scene: configurationStore.scene)
         renderEngine.setSystemReduceMotionEnabled(systemReduceMotionEnabled)
         let memoryPressureSource = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
@@ -1093,6 +1136,7 @@ final class AppModel: ObservableObject {
                     guard let self, !self.isShuttingDown else { return }
                     let previous = self.lastAppliedCaptureSettings
                     self.lastAppliedCaptureSettings = scene
+                    self.liveOverlaySources.configure(scene: scene)
                     if previous.selectedWindowID != scene.selectedWindowID,
                        scene.selectedWindowID != nil,
                        self.errorMessage == Self.sceneWindowAmbiguityMessage {
@@ -1224,6 +1268,9 @@ final class AppModel: ObservableObject {
         observeAudioDeviceChanges()
         observeAudioHardwareChanges()
         if automaticallyPublishSyphon { setSyphonPublishing(true) }
+        if configurationStore.scene.webcamOnly {
+            Task { @MainActor [weak self] in await self?.startWebcamOnlyCapture() }
+        }
     }
 
     private func startPerformanceMonitoring() {
@@ -1321,8 +1368,67 @@ final class AppModel: ObservableObject {
         return result == KERN_SUCCESS ? info.resident_size : 0
     }
 
+    func startWebcamOnlyCapture() async {
+        guard !isShuttingDown else { return }
+        let resumeSyphon = syphonShouldPublish
+        if let selectedCaptureFilter { screenFilterBeforeWebcamOnly = selectedCaptureFilter }
+        if isCapturing { await stopCapture() }
+        frameBuffer.clear()
+        outputFrameBuffer.clear()
+        var scene = configurationStore.scene
+        scene.webcamOnly = true
+        scene.sceneMode = .screen
+        scene.camera.mode = .fullScreen
+        scene.fitMode = .fit
+        scene.blurMode = .off
+        configurationStore.scene = scene
+        webcamOnlyCaptureActive = true
+        selectedCaptureFilter = nil
+        sourceName = "Webcam"
+        status = .starting
+        privacyProtectionAvailable = true
+        liveOverlaySources.configure(scene: scene)
+        updateRenderer()
+        if resumeSyphon { setSyphonPublishing(true) }
+        if AVCaptureDevice.authorizationStatus(for: .video) == .denied {
+            status = .failed
+            errorMessage = "Allow camera access in macOS System Settings to use webcam-only mode."
+        }
+    }
+
+    func resumeScreenCaptureAfterWebcamOnly() async {
+        guard !isShuttingDown else { return }
+        let previousFilter = screenFilterBeforeWebcamOnly
+        if webcamOnlyCaptureActive { await stopCapture() }
+        guard CGPreflightScreenCaptureAccess() else {
+            errorMessage = "Allow Screen Recording in macOS System Settings to capture a display."
+            return
+        }
+        do {
+            let filter: SCContentFilter?
+            if let previousFilter {
+                filter = previousFilter
+            } else {
+                filter = try await restoredLaunchFilter()
+            }
+            if let filter {
+                await received(filter: filter)
+                screenFilterBeforeWebcamOnly = nil
+            }
+        } catch {
+            errorMessage = "Could not resume screen capture: \(error.localizedDescription)"
+        }
+    }
+
     func chooseSource() {
         guard !isShuttingDown else { return }
+        if webcamOnlyCaptureActive {
+            webcamOnlyCaptureActive = false
+            configurationStore.scene.webcamOnly = false
+            renderEngine.setCaptureActive(false)
+            frameBuffer.clear()
+            hasActiveStream = false
+        }
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         captureRecoveryTask?.cancel()
@@ -1547,12 +1653,15 @@ final class AppModel: ObservableObject {
     }
 
     private func restoredLaunchFilter() async throws -> SCContentFilter? {
-        guard let data = UserDefaults.standard.data(forKey: "screenMotionLab.lastCaptureSource"),
-              let source = try? JSONDecoder().decode(LaunchCaptureSource.self, from: data) else { return nil }
         let content = try await WindowCatalogRequest.load(
             timeoutNanoseconds: 5_000_000_000,
             onScreenWindowsOnly: false
         )
+        let fallbackDisplay = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            ?? content.displays.first
+        let fallback = fallbackDisplay.map { SCContentFilter(display: $0, excludingWindows: []) }
+        guard let data = UserDefaults.standard.data(forKey: "screenMotionLab.lastCaptureSource"),
+              let source = try? JSONDecoder().decode(LaunchCaptureSource.self, from: data) else { return fallback }
 
         if source.kind == .window {
             let matchingWindow = source.windowID.flatMap { id in
@@ -1566,13 +1675,13 @@ final class AppModel: ObservableObject {
                 }
                 return windows.count == 1 ? windows.first : nil
             }
-            guard let matchingWindow else { return nil }
+            guard let matchingWindow else { return fallback }
             return SCContentFilter(desktopIndependentWindow: matchingWindow)
         }
 
         if source.kind == .application {
             guard let bundleID = source.bundleIdentifier,
-                  let runningApp = content.applications.first(where: { $0.bundleIdentifier == bundleID }) else { return nil }
+                  let runningApp = content.applications.first(where: { $0.bundleIdentifier == bundleID }) else { return fallback }
             let appWindows = content.windows.filter { $0.owningApplication?.bundleIdentifier == bundleID && $0.isOnScreen }
             let savedDisplay = source.displayID.flatMap { id in content.displays.first(where: { $0.displayID == id }) }
             let displayWithApp = savedDisplay.flatMap { display in
@@ -1581,12 +1690,12 @@ final class AppModel: ObservableObject {
             let display = displayWithApp
                 ?? appWindows.first.flatMap { window in content.displays.first(where: { $0.frame.intersects(window.frame) }) }
                 ?? savedDisplay
-            guard let display else { return nil }
+            guard let display else { return fallback }
             return SCContentFilter(display: display, including: [runningApp], exceptingWindows: [])
         }
 
         guard let displayID = source.displayID,
-              let display = content.displays.first(where: { $0.displayID == displayID }) else { return nil }
+              let display = content.displays.first(where: { $0.displayID == displayID }) else { return fallback }
         return SCContentFilter(display: display, excludingWindows: [])
     }
 
@@ -1894,7 +2003,18 @@ final class AppModel: ObservableObject {
     }
 
     func stopCapture() async {
-        guard isCapturing else { return }
+        guard isCapturing || webcamOnlyCaptureActive else { return }
+        if webcamOnlyCaptureActive {
+            webcamOnlyCaptureActive = false
+            configurationStore.scene.webcamOnly = false
+            liveOverlaySources.configure(scene: configurationStore.scene)
+            frameBuffer.clear()
+            renderEngine.setCaptureActive(false)
+            hasActiveStream = false
+            status = .idle
+            sourceName = "No source selected"
+            return
+        }
         captureSourceGeneration &+= 1
         windowCatalogRequestGeneration &+= 1
         captureSourceTransitionGeneration &+= 1
@@ -2442,7 +2562,7 @@ final class AppModel: ObservableObject {
         guard !isShuttingDown else { return }
         switch action {
         case .startCapture:
-            chooseSource()
+            startCaptureFromMenu()
         case .stopCapture:
             Task { await stopCapture() }
         case .pauseCamera:
@@ -2495,6 +2615,10 @@ final class AppModel: ObservableObject {
                 blurModeBeforeEntireFrame = configurationStore.scene.blurMode
                 configurationStore.scene.blurMode = .entireFrame
             }
+        case .toggleWebcam:
+            configurationStore.scene.webcam.enabled.toggle()
+        case .toggleWebcamBlur:
+            configurationStore.scene.webcam.isBlurred.toggle()
         }
     }
 
@@ -2634,6 +2758,7 @@ final class AppModel: ObservableObject {
             startWindowRefreshIfNeeded()
             startCameraTrackingIfNeeded()
         case .stopped:
+            if webcamOnlyCaptureActive { return }
             recordDiagnostic("Capture stopped")
             hasActiveStream = false
             renderEngine.setCaptureActive(false)
@@ -3621,6 +3746,7 @@ final class AppModel: ObservableObject {
     private func startWindowRefreshIfNeeded() {
         let scene = configurationStore.scene
         let needsWindowGeometry = !alwaysBlurredApplications.isEmpty
+                || (scene.webcam.enabled && scene.webcam.adaptsSize)
                 || scene.blurMode == .selectedWindows
                 || scene.blurMode == .background
                 || scene.trackedWindows.contains(where: \.isPrivate)
@@ -3986,7 +4112,8 @@ final class AppModel: ObservableObject {
         let activeWindowForComposition = scene.selectedWindowID
             .flatMap { selectedID in availableWindows.first(where: { $0.id == selectedID }) }
             ?? activeTargetWindow()
-        let activeWindowRect = (scene.highlightsActiveWindow || scene.blurMode == .background)
+        let activeWindowRect = (scene.highlightsActiveWindow || scene.blurMode == .background
+                || (scene.webcam.enabled && scene.webcam.adaptsSize))
             && scene.sceneMode == .screen
             && hasActiveStream
             ? activeWindowForComposition.flatMap { normalizedMask(for: $0, padding: 0) }

@@ -44,6 +44,14 @@ final class SceneRenderEngine {
     private let blurVerticalPipeline: MTLRenderPipelineState?
     private let syphonToneMapPipeline: MTLRenderPipelineState?
     private let syphonP3ConversionPipeline: MTLRenderPipelineState?
+    private let liveOverlaySDRPipeline: MTLRenderPipelineState?
+    private let liveOverlayHDRPipeline: MTLRenderPipelineState?
+    private let liveOverlayTextureLoader: MTKTextureLoader?
+    private var liveOverlaySources: LiveOverlaySources?
+    private var cachedWebTextures: [UUID: (image: CGImage, texture: MTLTexture)] = [:]
+    // Updated only on renderQueue, alongside the other live overlay state.
+    private var smoothedWebcamRect: CGRect?
+    private var lastWebcamLayoutTime: CFTimeInterval = 0
     private let syphonOutput: SyphonOutput?
     private let fallbackBackgroundTexture: MTLTexture?
     private let fallbackCursorTexture: MTLTexture?
@@ -152,6 +160,7 @@ final class SceneRenderEngine {
 
         device = MTLCreateSystemDefaultDevice()
         commandQueue = device?.makeCommandQueue()
+        liveOverlayTextureLoader = device.map { MTKTextureLoader(device: $0) }
         syphonOutput = device.map { SyphonOutput(device: $0) }
         fallbackBackgroundTexture = device.flatMap { Self.makeFallbackBackgroundTexture(device: $0) }
         fallbackCursorTexture = device.flatMap { Self.makeFallbackCursorTexture(device: $0) }
@@ -169,6 +178,8 @@ final class SceneRenderEngine {
         var blurVerticalPipelineState: MTLRenderPipelineState?
         var toneMapPipelineState: MTLRenderPipelineState?
         var p3ConversionPipelineState: MTLRenderPipelineState?
+        var liveOverlaySDRState: MTLRenderPipelineState?
+        var liveOverlayHDRState: MTLRenderPipelineState?
         if let device,
            let library = device.makeDefaultLibrary(),
            let vertex = library.makeFunction(name: "previewVertex"),
@@ -214,6 +225,24 @@ final class SceneRenderEngine {
                 descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
                 p3ConversionPipelineState = try? device.makeRenderPipelineState(descriptor: descriptor)
             }
+            if let overlayFragment = library.makeFunction(name: "liveOverlayFragment") {
+                for format in [MTLPixelFormat.bgra8Unorm, .rgba16Float] {
+                    let descriptor = MTLRenderPipelineDescriptor()
+                    descriptor.vertexFunction = vertex
+                    descriptor.fragmentFunction = overlayFragment
+                    descriptor.colorAttachments[0].pixelFormat = format
+                    descriptor.colorAttachments[0].isBlendingEnabled = true
+                    descriptor.colorAttachments[0].rgbBlendOperation = .add
+                    descriptor.colorAttachments[0].alphaBlendOperation = .add
+                    descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+                    descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+                    descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                    let state = try? device.makeRenderPipelineState(descriptor: descriptor)
+                    if format == .rgba16Float { liveOverlayHDRState = state }
+                    else { liveOverlaySDRState = state }
+                }
+            }
         }
         sdrPipeline = sdrPipelineState
         hdrPipeline = hdrPipelineState
@@ -222,6 +251,8 @@ final class SceneRenderEngine {
         blurVerticalPipeline = blurVerticalPipelineState
         syphonToneMapPipeline = toneMapPipelineState
         syphonP3ConversionPipeline = p3ConversionPipelineState
+        liveOverlaySDRPipeline = liveOverlaySDRState
+        liveOverlayHDRPipeline = liveOverlayHDRState
 
         sourceObserverID = sourceFrames.addFrameObserver { [weak self] snapshot in
             guard let self else { return }
@@ -250,6 +281,14 @@ final class SceneRenderEngine {
             NotificationCenter.default.removeObserver(outputPoolFreeBufferObserver)
         }
     }
+
+    func setLiveOverlaySources(_ sources: LiveOverlaySources) {
+        lock.lock()
+        liveOverlaySources = sources
+        lock.unlock()
+    }
+
+    func requestLiveOverlayRender() { scheduleRender(onlyWhileCaptureActive: true) }
 
     func update(
         scene: SceneConfiguration,
@@ -611,6 +650,8 @@ final class SceneRenderEngine {
     ) -> Bool {
         guard let commandQueue, let textureCache else { return false }
         guard renderingError(for: parameters.scene) == nil else { return false }
+        let overlaySnapshot = liveOverlaySources?.snapshot()
+        let source = parameters.scene.webcamOnly ? (overlaySnapshot?.camera ?? source) : source
         lock.lock()
         let backgroundMedia = self.backgroundMedia
         lock.unlock()
@@ -670,23 +711,73 @@ final class SceneRenderEngine {
         let thermalState = ProcessInfo.processInfo.thermalState
         let shouldThrottle = parameters.scene.adaptsQualityToThermalState
             && (thermalState == .serious || thermalState == .critical)
+        let sourceAspect = CGFloat(CVPixelBufferGetWidth(source))
+            / max(CGFloat(CVPixelBufferGetHeight(source)), 1)
         let cameraPose: CameraPose
-        if parameters.scene.sceneMode == .selectedWindowOnBackground
+        if parameters.scene.webcamOnly {
+            cameraPose = CameraPose(centerX: 0.5, centerY: 0.5, zoom: 1)
+        } else if parameters.scene.sceneMode == .selectedWindowOnBackground
             && !parameters.scene.cursorFollowOverlayEnabled {
-            let availableScale = 1 - 2 * parameters.scene.windowCompositionPadding
+            let foreground = parameters.foregroundWindowRect?.metalValue ?? SIMD4<Float>(0, 0, 1, 1)
+            let windowAspect = sourceAspect * CGFloat(foreground.z / max(foreground.w, 0.001))
+            let outputAspect = CGFloat(width) / CGFloat(height)
+            let fitWidth = min(1, windowAspect / outputAspect)
+            let fitHeight = min(1, outputAspect / windowAspect)
+            // Preserve the window's size when a webcam appears. Leave only a
+            // narrow edge margin; older profiles may have a larger saved margin.
+            let zoom = min(0.96, max(0.25, parameters.scene.windowCompositionScale
+                * (1 - 2 * min(parameters.scene.windowCompositionPadding, 0.025))))
+            let baseCenterX = 0.5 + CGFloat(zoom) * (CGFloat(parameters.scene.windowCompositionPositionX) - 0.5)
+            let baseCenterY = 0.5 + CGFloat(zoom) * (CGFloat(parameters.scene.windowCompositionPositionY) - 0.5)
+            var shift = CGSize.zero
+            if parameters.scene.webcam.enabled, overlaySnapshot?.camera != nil {
+                let webcamWidth = Self.webcamPresentationWidth(scene: parameters.scene, contentAspect: windowAspect)
+                let webcamHeight = Self.webcamPresentationHeight(scene: parameters.scene, width: webcamWidth, camera: overlaySnapshot?.camera)
+                shift = Self.windowDisplacement(
+                    webcamPosition: parameters.scene.webcam.position,
+                    webcamSize: CGSize(width: webcamWidth, height: webcamHeight),
+                    windowCenter: CGPoint(x: baseCenterX, y: baseCenterY),
+                    windowSize: CGSize(width: fitWidth * CGFloat(zoom), height: fitHeight * CGFloat(zoom))
+                )
+            }
             cameraPose = CameraPose(
-                centerX: 1 - parameters.scene.windowCompositionPositionX,
-                centerY: 1 - parameters.scene.windowCompositionPositionY,
-                zoom: parameters.scene.windowCompositionScale * availableScale
+                centerX: 1 - parameters.scene.windowCompositionPositionX - Float(shift.width) / zoom,
+                centerY: 1 - parameters.scene.windowCompositionPositionY - Float(shift.height) / zoom,
+                zoom: zoom
             )
         } else {
-            cameraPose = cameraPoseOverride ?? cameraDirector.pose(
+            var pose = cameraPoseOverride ?? cameraDirector.pose(
                 at: presentationTime,
                 configuration: Self.effectiveCameraConfiguration(
                     parameters.scene.camera,
                     systemReduceMotionEnabled: parameters.systemReduceMotionEnabled
                 )
             )
+            if parameters.scene.sceneMode == .screen,
+               parameters.scene.camera.mode == .smart,
+               parameters.scene.webcam.enabled,
+               overlaySnapshot?.camera != nil,
+               let active = parameters.activeWindowRect?.metalValue,
+               active.z > 0, active.w > 0 {
+                let webcamWidth = Self.webcamPresentationWidth(scene: parameters.scene, contentAspect: sourceAspect,
+                    activeWindowWidth: CGFloat(active.z) * min(1, sourceAspect / (CGFloat(width) / CGFloat(height))) * CGFloat(pose.zoom))
+                let webcamHeight = Self.webcamPresentationHeight(scene: parameters.scene, width: webcamWidth, camera: overlaySnapshot?.camera)
+                let outputAspect = CGFloat(width) / CGFloat(height)
+                let fitWidth = min(1, sourceAspect / outputAspect)
+                let fitHeight = min(1, outputAspect / sourceAspect)
+                let center = CGPoint(
+                    x: 0.5 + CGFloat(pose.zoom) * ((1 - fitWidth) / 2 + CGFloat(active.x + active.z / 2) * fitWidth - CGFloat(pose.centerX)),
+                    y: 0.5 + CGFloat(pose.zoom) * ((1 - fitHeight) / 2 + CGFloat(active.y + active.w / 2) * fitHeight - CGFloat(pose.centerY))
+                )
+                let size = CGSize(width: CGFloat(active.z) * fitWidth * CGFloat(pose.zoom),
+                                  height: CGFloat(active.w) * fitHeight * CGFloat(pose.zoom))
+                let shift = Self.windowDisplacement(webcamPosition: parameters.scene.webcam.position,
+                                                    webcamSize: CGSize(width: webcamWidth, height: webcamHeight),
+                                                    windowCenter: center, windowSize: size)
+                pose.centerX -= Float(shift.width) / max(pose.zoom, 0.5)
+                pose.centerY -= Float(shift.height) / max(pose.zoom, 0.5)
+            }
+            cameraPose = pose
         }
         // SCStreamConfiguration already sizes the delivered pixel buffer to the
         // chosen display or window. SCFrameInfo.contentRect describes the
@@ -694,8 +785,6 @@ final class SceneRenderEngine {
         // that buffer. Applying it here cuts off window edges and changes the
         // aspect ratio when a window is moved or resized.
         let sourceContentRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        let sourceAspect = CGFloat(CVPixelBufferGetWidth(source))
-            / max(CGFloat(CVPixelBufferGetHeight(source)), 1)
         let cursorState = cursorStateOverride ?? parameters.cursorState
         let cursorSettings = parameters.scene.cursor
         var uniforms = SceneRenderUniforms(
@@ -726,8 +815,8 @@ final class SceneRenderEngine {
             windowStyle: SIMD4<Float>(
                 parameters.scene.windowOpacity,
                 parameters.scene.highlightsActiveWindow ? 1 : 0,
-                0,
-                0
+                parameters.scene.frameCornerRadius / Float(height),
+                Float(width) / Float(height)
             ),
             modes: SIMD4<UInt32>(
                 parameters.scene.blurMode.shaderValue,
@@ -894,6 +983,15 @@ final class SceneRenderEngine {
         }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
+        let liveOverlayLifetimes = encodeLiveOverlays(
+            on: commandBuffer,
+            destination: outputTexture,
+            scene: parameters.scene,
+            snapshot: overlaySnapshot,
+            textureCache: textureCache,
+            contentAspect: sourceAspect * CGFloat((parameters.foregroundWindowRect?.metalValue.z ?? 1) / max(parameters.foregroundWindowRect?.metalValue.w ?? 1, 0.001)),
+            activeWindowWidth: parameters.activeWindowRect.map { CGFloat($0.width) * min(1, sourceAspect / (CGFloat(width) / CGFloat(height))) * CGFloat(cameraPose.zoom) }
+        )
         let syphonConversionRequired = outputColorSpace.requiresWideGamut && syphonOutput?.hasClients == true
         let toneMappedSyphonTexture: MTLTexture?
         if syphonConversionRequired {
@@ -966,6 +1064,7 @@ final class SceneRenderEngine {
             _ = toneMappedTextureLifetime
             _ = backgroundTextureLifetime
             _ = backgroundPixelBufferLifetime
+            _ = liveOverlayLifetimes
             self.inFlightFrames.signal()
         }
         if let syphonOutput {
@@ -980,6 +1079,173 @@ final class SceneRenderEngine {
         commandBuffer.commit()
         lock.unlock()
         return true
+    }
+
+    private struct LiveOverlayUniforms {
+        var rect: SIMD4<Float>
+        var crop: SIMD4<Float>
+        var shape: UInt32
+        var outputMode: UInt32
+        var cornerRadius: Float
+        var padding: Float = 0
+        var frameCornerRadius: Float
+        var outputAspect: Float
+    }
+
+    private func encodeLiveOverlays(
+        on commandBuffer: MTLCommandBuffer,
+        destination: MTLTexture,
+        scene: SceneConfiguration,
+        snapshot: LiveOverlaySources.Snapshot?,
+        textureCache: CVMetalTextureCache,
+        contentAspect: CGFloat,
+        activeWindowWidth: CGFloat?
+    ) -> [CVMetalTexture] {
+        guard let snapshot,
+              let pipeline = scene.activeOutputColorSpace.isHDR ? liveOverlayHDRPipeline : liveOverlaySDRPipeline else { return [] }
+        var layers: [(MTLTexture, CGRect, SIMD4<Float>, UInt32, Float)] = []
+        var lifetimes: [CVMetalTexture] = []
+
+        if scene.webcam.enabled && !scene.webcamOnly,
+           let frame = snapshot.camera {
+            var reference: CVMetalTexture?
+            let result = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, textureCache, frame, nil, .bgra8Unorm,
+                CVPixelBufferGetWidth(frame), CVPixelBufferGetHeight(frame), 0, &reference
+            )
+            if result == kCVReturnSuccess,
+               let reference,
+               let texture = CVMetalTextureGetTexture(reference) {
+                let cameraAspect = CGFloat(texture.width) / CGFloat(max(texture.height, 1))
+                let webcam = scene.webcam
+                let width = Self.webcamPresentationWidth(scene: scene, contentAspect: contentAspect, activeWindowWidth: activeWindowWidth)
+                let height = Self.webcamPresentationHeight(scene: scene, width: width, camera: frame)
+                let targetRect = Self.anchoredRect(position: webcam.position, width: width, height: height)
+                let rect = smoothWebcamRect(toward: targetRect)
+                let sourceCrop = webcam.sourceCrop(cameraAspect: cameraAspect)
+                let crop = SIMD4<Float>(
+                    Float(sourceCrop.minX), Float(sourceCrop.minY),
+                    Float(sourceCrop.width), Float(sourceCrop.height)
+                )
+                layers.append((texture, rect, crop, webcam.shape.shaderValue, webcam.isBlurred ? 0.012 : 0))
+                lifetimes.append(reference)
+            }
+        }
+        if !scene.webcam.enabled || scene.webcamOnly || snapshot.camera == nil {
+            smoothedWebcamRect = nil
+            lastWebcamLayoutTime = 0
+        }
+
+        for overlay in scene.webOverlays where overlay.enabled {
+            guard let image = snapshot.webImages[overlay.id], let loader = liveOverlayTextureLoader else { continue }
+            let texture: MTLTexture
+            if let cached = cachedWebTextures[overlay.id], cached.image === image {
+                texture = cached.texture
+            } else if let loaded = try? loader.newTexture(cgImage: image, options: [.SRGB: false]) {
+                texture = loaded
+                cachedWebTextures[overlay.id] = (image, loaded)
+            } else { continue }
+            let rect = overlay.frameRect
+            layers.append((texture, rect, SIMD4<Float>(0, 0, 1, 1), 0, 0))
+        }
+        cachedWebTextures = cachedWebTextures.filter { key, _ in
+            scene.webOverlays.contains(where: { $0.id == key && $0.enabled })
+        }
+        guard !layers.isEmpty else { return lifetimes }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = destination
+        pass.colorAttachments[0].loadAction = .load
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return lifetimes }
+        encoder.setRenderPipelineState(pipeline)
+        for (texture, rect, crop, shape, blur) in layers {
+            var uniforms = LiveOverlayUniforms(
+                rect: SIMD4<Float>(Float(rect.minX), Float(rect.minY), Float(rect.width), Float(rect.height)),
+                crop: crop,
+                shape: shape,
+                outputMode: scene.activeOutputColorSpace.isHDR ? 2 : (scene.activeOutputColorSpace.requiresWideGamut ? 1 : 0),
+                cornerRadius: 0.16,
+                padding: blur,
+                frameCornerRadius: scene.frameCornerRadius / Float(max(scene.outputHeight, 1)),
+                outputAspect: Float(scene.outputWidth) / Float(max(scene.outputHeight, 1))
+            )
+            encoder.setFragmentTexture(texture, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LiveOverlayUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        encoder.endEncoding()
+        return lifetimes
+    }
+
+    private func smoothWebcamRect(toward target: CGRect) -> CGRect {
+        let now = CACurrentMediaTime()
+        defer { lastWebcamLayoutTime = now }
+        guard let previous = smoothedWebcamRect, lastWebcamLayoutTime > 0 else {
+            smoothedWebcamRect = target
+            return target
+        }
+        let elapsed = min(max(now - lastWebcamLayoutTime, 1.0 / 120.0), 0.1)
+        let fraction = CGFloat(1 - exp(-elapsed / 0.23))
+        let next = CGRect(
+            x: previous.minX + (target.minX - previous.minX) * fraction,
+            y: previous.minY + (target.minY - previous.minY) * fraction,
+            width: previous.width + (target.width - previous.width) * fraction,
+            height: previous.height + (target.height - previous.height) * fraction
+        )
+        smoothedWebcamRect = next
+        return next
+    }
+
+    private static func anchoredRect(position: CGPoint, width: CGFloat, height: CGFloat) -> CGRect {
+        let margin: CGFloat = 0.025
+        let x = min(max(position.x - width / 2, margin), 1 - margin - width)
+        let y = min(max(position.y - height / 2, margin), 1 - margin - height)
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    static func webcamPresentationHeight(scene: SceneConfiguration, width: CGFloat, camera: CVPixelBuffer? = nil) -> CGFloat {
+        let outputAspect = CGFloat(scene.outputWidth) / CGFloat(max(scene.outputHeight, 1))
+        guard scene.webcam.shape == .original else { return width * outputAspect }
+        let cameraAspect = camera.map { CGFloat(CVPixelBufferGetWidth($0)) / CGFloat(max(CVPixelBufferGetHeight($0), 1)) } ?? (16.0 / 9.0)
+        let cropAspect = cameraAspect * (1 - CGFloat(scene.webcam.cropLeft + scene.webcam.cropRight))
+            / max(1 - CGFloat(scene.webcam.cropTop + scene.webcam.cropBottom), 0.1)
+        return width * outputAspect / max(cropAspect, 0.1)
+    }
+
+    private static func windowDisplacement(
+        webcamPosition: CGPoint,
+        webcamSize: CGSize,
+        windowCenter: CGPoint,
+        windowSize: CGSize
+    ) -> CGSize {
+        let margin: CGFloat = 0.025
+        let horizontal = abs(webcamPosition.x - 0.5) >= abs(webcamPosition.y - 0.5)
+        if horizontal {
+            let direction: CGFloat = webcamPosition.x <= 0.5 ? 1 : -1
+            let desired = min(0.2, webcamSize.width * 0.58)
+            let room = direction > 0
+                ? 1 - margin - windowSize.width / 2 - windowCenter.x
+                : windowCenter.x - windowSize.width / 2 - margin
+            return CGSize(width: direction * max(0, min(desired, room)), height: 0)
+        }
+        let direction: CGFloat = webcamPosition.y <= 0.5 ? 1 : -1
+        let desired = min(0.18, webcamSize.height * 0.58)
+        let room = direction > 0
+            ? 1 - margin - windowSize.height / 2 - windowCenter.y
+            : windowCenter.y - windowSize.height / 2 - margin
+        return CGSize(width: 0, height: direction * max(0, min(desired, room)))
+    }
+
+    static func webcamPresentationWidth(scene: SceneConfiguration, contentAspect: CGFloat, activeWindowWidth: CGFloat? = nil) -> CGFloat {
+        let outputAspect = CGFloat(scene.outputWidth) / CGFloat(max(scene.outputHeight, 1))
+        let maximum = min(CGFloat(scene.webcam.maximumWidth), 0.82 / outputAspect)
+        let minimum = min(max(CGFloat(scene.webcam.minimumWidth), 0.05), maximum)
+        guard scene.webcam.adaptsSize else { return maximum }
+        let occupiedWidth = scene.sceneMode == .selectedWindowOnBackground
+            ? min(1, contentAspect / outputAspect) * min(0.96, max(0.25, CGFloat(scene.windowCompositionScale)))
+            : activeWindowWidth ?? 0
+        guard occupiedWidth > 0 else { return maximum }
+        return min(maximum, max(minimum, 1 - occupiedWidth - 0.06))
     }
 
     private struct BlurTextureSet {

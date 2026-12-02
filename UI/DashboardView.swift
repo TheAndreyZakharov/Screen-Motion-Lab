@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -9,6 +10,7 @@ private enum LabSection: String, CaseIterable {
     case appearance = "Appearance"
     case output = "Output"
     case audio = "Audio"
+    case webcam = "Webcam"
     case integrations = "Integrations"
     case privacy = "Privacy"
     case hotkeys = "Hotkeys"
@@ -24,6 +26,7 @@ private enum LabSection: String, CaseIterable {
         case .appearance: "sparkles"
         case .output: "dot.radiowaves.left.and.right"
         case .audio: "speaker.wave.2.fill"
+        case .webcam: "web.camera.fill"
         case .integrations: "point.3.connected.trianglepath.dotted"
         case .privacy: "hand.raised.fill"
         case .hotkeys: "keyboard"
@@ -38,6 +41,7 @@ private enum QuickCaptureMode: String, CaseIterable, Identifiable {
     case smart
     case fullScreen
     case selectedWindow
+    case webcamOnly
 
     var id: String { rawValue }
 
@@ -46,6 +50,7 @@ private enum QuickCaptureMode: String, CaseIterable, Identifiable {
         case .smart: "Active app"
         case .fullScreen: "Entire screen"
         case .selectedWindow: "Specific window"
+        case .webcamOnly: "Webcam only"
         }
     }
 
@@ -54,6 +59,7 @@ private enum QuickCaptureMode: String, CaseIterable, Identifiable {
         case .smart: "Follows the window you switch to"
         case .fullScreen: "Shows the full display"
         case .selectedWindow: "Places one app over a clean background"
+        case .webcamOnly: "Shows the full camera frame"
         }
     }
 
@@ -62,6 +68,7 @@ private enum QuickCaptureMode: String, CaseIterable, Identifiable {
         case .smart: "macwindow.on.rectangle"
         case .fullScreen: "display"
         case .selectedWindow: "rectangle.inset.filled"
+        case .webcamOnly: "web.camera.fill"
         }
     }
 }
@@ -171,6 +178,8 @@ struct DashboardView: View {
     @State private var obsPassword = ""
     @State private var showEnableLocalOBSConfirmation = false
     @State private var selectedApplicationRuleBundleIdentifier = ""
+    @State private var webcamPlacementShowsMinimum = false
+    @State private var selectedWebOverlayID: UUID?
 
     init(model: AppModel, configuration: ConfigurationStore) {
         self.model = model
@@ -207,7 +216,8 @@ struct DashboardView: View {
             }
         }
         .onChange(of: selection) { _, newValue in
-            if newValue != .dashboard && newValue != .output && newValue != .audio {
+            if newValue != .dashboard && newValue != .output && newValue != .audio
+                && newValue != .webcam && newValue != .integrations {
                 advancedNavigationExpanded = true
             }
         }
@@ -303,6 +313,8 @@ struct DashboardView: View {
                 sectionButton(.dashboard)
                 sectionButton(.output)
                 sectionButton(.audio)
+                sectionButton(.webcam)
+                sectionButton(.integrations)
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -334,7 +346,6 @@ struct DashboardView: View {
                             LabSection.scene,
                             .camera,
                             .appearance,
-                            .integrations,
                             .privacy,
                             .hotkeys,
                             .performance,
@@ -787,6 +798,7 @@ struct DashboardView: View {
     }
 
     private var quickCaptureMode: QuickCaptureMode {
+        if configuration.scene.webcamOnly { return .webcamOnly }
         if configuration.scene.sceneMode == .selectedWindowOnBackground { return .selectedWindow }
         switch configuration.scene.camera.mode {
         case .fullScreen: return .fullScreen
@@ -826,6 +838,7 @@ struct DashboardView: View {
                 }
             }
 
+            if quickCaptureMode != .webcamOnly {
             HStack(spacing: 12) {
                 Image(systemName: "square.on.square")
                     .foregroundStyle(Color.labBlue)
@@ -842,7 +855,9 @@ struct DashboardView: View {
                     .toggleStyle(.switch)
             }
             .padding(.top, 6)
+            }
 
+            if quickCaptureMode != .webcamOnly {
             HStack(spacing: 12) {
                 Label("Follow cursor", systemImage: "cursorarrow.motionlines")
                     .font(.system(size: 12, weight: .medium))
@@ -869,8 +884,9 @@ struct DashboardView: View {
                 .toggleStyle(.switch)
             }
             .padding(.top, 5)
+            }
 
-            if configuration.scene.cursorFollowOverlayEnabled {
+            if configuration.scene.cursorFollowOverlayEnabled && quickCaptureMode != .webcamOnly {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 12) {
                         Label("Cursor zoom", systemImage: "plus.magnifyingglass")
@@ -890,7 +906,7 @@ struct DashboardView: View {
                 }
                 .padding(.top, 4)
             }
-            if quickCaptureMode != .selectedWindow {
+            if quickCaptureMode != .selectedWindow && quickCaptureMode != .webcamOnly {
                 HStack(spacing: 8) {
                     Image(systemName: "macwindow.on.rectangle")
                         .foregroundStyle(Color.labGreen)
@@ -935,7 +951,15 @@ struct DashboardView: View {
     }
 
     private func setQuickCaptureMode(_ mode: QuickCaptureMode) {
+        if mode == .webcamOnly {
+            Task { await model.startWebcamOnlyCapture() }
+            return
+        }
         var scene = configuration.scene
+        let wasWebcamOnly = scene.webcamOnly
+        if scene.webcamOnly {
+            scene.webcamOnly = false
+        }
         switch mode {
         case .smart:
             scene.sceneMode = .screen
@@ -958,8 +982,15 @@ struct DashboardView: View {
                 scene.selectedWindowID = activeWindowID
                 scene.selectedWindowBundleIdentifier = model.availableWindows.first(where: { $0.id == activeWindowID })?.bundleIdentifier
             }
+        case .webcamOnly:
+            break
         }
         configuration.scene = scene
+        if wasWebcamOnly {
+            Task { await model.resumeScreenCaptureAfterWebcamOnly() }
+        } else if !model.isCapturing {
+            model.startCaptureFromMenu()
+        }
     }
 
     private func setBackgroundBlur(_ enabled: Bool) {
@@ -1024,6 +1055,8 @@ struct DashboardView: View {
                 outputControls
             case .audio:
                 audioControls
+            case .webcam:
+                webcamControls
             case .integrations:
                 integrationsPanel
             case .privacy:
@@ -1663,7 +1696,7 @@ struct DashboardView: View {
                     LabeledSlider(title: "Window scale", value: Binding(
                         get: { configuration.scene.windowCompositionScale },
                         set: { configuration.scene.windowCompositionScale = $0 }
-                    ), range: 0.25 ... 4, suffix: "×")
+                    ), range: 0.25 ... 1, suffix: "×")
                     LabeledSlider(title: "Horizontal placement", value: Binding(
                         get: { configuration.scene.windowCompositionPositionX },
                         set: { configuration.scene.windowCompositionPositionX = $0 }
@@ -1690,6 +1723,19 @@ struct DashboardView: View {
                 LabeledSlider(title: "Window corner radius", value: $configuration.scene.windowCornerRadius, range: 0 ... 48, suffix: " px")
                 LabeledSlider(title: "Window shadow", value: $configuration.scene.windowShadowRadius, range: 0 ... 64, suffix: " px")
                 LabeledSlider(title: "Border", value: $configuration.scene.windowBorderWidth, range: 0 ... 8, suffix: " px")
+            }
+            SettingsCard(title: "Output frame corners", subtitle: "Round all four corners of the final output. The area outside the frame is black in preview, recordings and OBS.") {
+                Toggle("Round output corners", isOn: Binding(
+                    get: { configuration.scene.frameCornerRadius > 0 },
+                    set: { configuration.scene.frameCornerRadius = $0 ? 28 : 0 }
+                ))
+                .toggleStyle(.switch)
+                if configuration.scene.frameCornerRadius > 0 {
+                    LabeledSlider(title: "Corner radius", value: Binding(
+                        get: { configuration.scene.frameCornerRadius },
+                        set: { configuration.scene.frameCornerRadius = $0 }
+                    ), range: 4 ... 120, suffix: " px")
+                }
             }
             SettingsCard(title: "Cursor", subtitle: "Choose native capture or a GPU rendered virtual cursor, then tune motion and click effects.") {
                 Picker("Display mode", selection: cursorBinding(\.mode)) {
@@ -2045,6 +2091,154 @@ struct DashboardView: View {
         }
     }
 
+    private var webcamControls: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Webcam", subtitle: "Your camera is composited into the same frame sent to preview, recording and OBS.") {
+                Toggle("Show webcam over the selected screen or app", isOn: $configuration.scene.webcam.enabled)
+                    .toggleStyle(.switch)
+                    .disabled(configuration.scene.webcamOnly)
+                Toggle("Adapt webcam size to the available space", isOn: $configuration.scene.webcam.adaptsSize)
+                    .toggleStyle(.switch)
+                Toggle("Blur webcam", isOn: $configuration.scene.webcam.isBlurred)
+                    .toggleStyle(.switch)
+                Picker("Camera", selection: Binding(
+                    get: { configuration.scene.webcam.deviceID ?? "" },
+                    set: { configuration.scene.webcam.deviceID = $0.isEmpty ? nil : $0 }
+                )) {
+                    Text("System default").tag("")
+                    ForEach(LiveOverlaySources.cameras, id: \.uniqueID) { device in
+                        Text(device.localizedName).tag(device.uniqueID)
+                    }
+                }
+                .frame(maxWidth: 430)
+                if configuration.scene.webcam.enabled || configuration.scene.webcamOnly {
+                    WebcamCropEditor(session: model.liveOverlaySources.session,
+                                     webcam: $configuration.scene.webcam)
+                    Toggle("Show portrait guide in this setup preview", isOn: $configuration.scene.webcam.faceGuideEnabled)
+                        .toggleStyle(.switch)
+                    Text("Drag a white edge to crop, or drag inside the frame to move the selected area without changing its size. Dark areas are removed before the selected shape is applied.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    HStack {
+                        Text("Webcam zoom")
+                        Slider(value: Binding(
+                            get: { Double(configuration.scene.webcam.zoom) },
+                            set: { configuration.scene.webcam.zoom = Float($0) }
+                        ), in: 1...4, step: 0.1)
+                        Text(String(format: "%.1f×", configuration.scene.webcam.zoom))
+                            .font(.system(.body, design: .monospaced)).frame(width: 48)
+                    }
+                    .disabled(configuration.scene.webcamOnly)
+                    Button("Reset crop") {
+                        var webcam = configuration.scene.webcam
+                        webcam.cropLeft = 0; webcam.cropRight = 0
+                        webcam.cropTop = 0; webcam.cropBottom = 0
+                        configuration.scene.webcam = webcam
+                    }.buttonStyle(.bordered)
+                }
+            }
+            SettingsCard(title: "Placement and shape", subtitle: "Click or drag on the 16:9 canvas to fix the webcam in place.") {
+                Picker("Shape", selection: $configuration.scene.webcam.shape) {
+                    ForEach(WebcamShape.allCases) { shape in Text(shape.title).tag(shape) }
+                }
+                .pickerStyle(.segmented)
+                HStack(spacing: 12) {
+                    Text("Preview size")
+                    Picker("Preview size", selection: $webcamPlacementShowsMinimum) {
+                        Text("Maximum").tag(false)
+                        Text("Minimum").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 240)
+                    Spacer()
+                    Text(webcamPlacementShowsMinimum
+                         ? "\(Int(configuration.scene.webcam.minimumWidth * 100))%"
+                         : "\(Int(configuration.scene.webcam.maximumWidth * 100))%")
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                GeometryReader { geometry in
+                    let position = configuration.scene.webcam.position
+                    let scene = configuration.scene
+                    let outputAspect = CGFloat(scene.outputWidth) / CGFloat(max(scene.outputHeight, 1))
+                    let cameraAspect = webcamCameraAspect(session: model.liveOverlaySources.session,
+                        frame: model.liveOverlaySources.snapshot().camera)
+                    let sourceCrop = scene.webcam.sourceCrop(cameraAspect: cameraAspect)
+                    let webcamWidth = webcamPlacementShowsMinimum
+                        ? CGFloat(scene.webcam.minimumWidth) : CGFloat(scene.webcam.maximumWidth)
+                    let webcamHeight = scene.webcam.shape == .original
+                        ? webcamWidth * outputAspect * sourceCrop.height / max(sourceCrop.width * cameraAspect, 0.1)
+                        : webcamWidth * outputAspect
+                    let markerWidth = webcamWidth * geometry.size.width
+                    let markerHeight = webcamHeight * geometry.size.height
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: 10).fill(Color.labControlSurface)
+                        RoundedRectangle(cornerRadius: 10).strokeBorder(Color.labSeparator, lineWidth: 1)
+                        Path { path in
+                            path.move(to: CGPoint(x: geometry.size.width / 3, y: 0))
+                            path.addLine(to: CGPoint(x: geometry.size.width / 3, y: geometry.size.height))
+                            path.move(to: CGPoint(x: geometry.size.width * 2 / 3, y: 0))
+                            path.addLine(to: CGPoint(x: geometry.size.width * 2 / 3, y: geometry.size.height))
+                            path.move(to: CGPoint(x: 0, y: geometry.size.height / 3))
+                            path.addLine(to: CGPoint(x: geometry.size.width, y: geometry.size.height / 3))
+                            path.move(to: CGPoint(x: 0, y: geometry.size.height * 2 / 3))
+                            path.addLine(to: CGPoint(x: geometry.size.width, y: geometry.size.height * 2 / 3))
+                        }.stroke(Color.labSeparator.opacity(0.7), lineWidth: 1)
+                        ZStack {
+                            WebcamCroppedLivePreview(session: model.liveOverlaySources.session,
+                                                     sourceCrop: sourceCrop)
+                            if !scene.webcam.enabled {
+                                Color.labBlue.overlay(Image(systemName: "web.camera.fill")
+                                    .font(.system(size: 20, weight: .semibold)).foregroundStyle(.white))
+                            }
+                        }
+                            .frame(width: markerWidth, height: markerHeight)
+                            .clipShape(WebcamPlacementShape(shape: scene.webcam.shape))
+                            .overlay(WebcamPlacementShape(shape: scene.webcam.shape)
+                                .stroke(Color.white.opacity(0.85), lineWidth: 2))
+                            .shadow(color: .black.opacity(0.2), radius: 5, y: 2)
+                            .position(x: min(max(position.x * geometry.size.width, markerWidth / 2 + 12), geometry.size.width - markerWidth / 2 - 12),
+                                      y: min(max(position.y * geometry.size.height, markerHeight / 2 + 12), geometry.size.height - markerHeight / 2 - 12))
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                        guard geometry.size.width > 0, geometry.size.height > 0 else { return }
+                        var webcam = configuration.scene.webcam
+                        webcam.place(at: CGPoint(x: value.location.x / geometry.size.width,
+                                                 y: value.location.y / geometry.size.height))
+                        configuration.scene.webcam = webcam
+                    })
+                }
+                .frame(width: 480, height: 270)
+                .accessibilityLabel("Webcam position on output canvas")
+                .accessibilityValue("\(Int(configuration.scene.webcam.position.x * 100)) percent from left, \(Int(configuration.scene.webcam.position.y * 100)) percent from top")
+                Text("The camera outline uses your crop and selected shape. Switch between the minimum and maximum sizes to preview both limits.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                HStack {
+                    Text("Minimum webcam width")
+                    Slider(value: Binding(
+                        get: { Double(configuration.scene.webcam.minimumWidth) },
+                        set: { configuration.scene.webcam.minimumWidth = Float($0) }
+                    ), in: 0.05...Double(configuration.scene.webcam.maximumWidth), step: 0.01)
+                    Text("\(Int(configuration.scene.webcam.minimumWidth * 100))%")
+                        .font(.system(.body, design: .monospaced)).frame(width: 46)
+                }
+                HStack {
+                    Text("Maximum webcam width")
+                    Slider(value: Binding(
+                        get: { Double(configuration.scene.webcam.maximumWidth) },
+                        set: {
+                            configuration.scene.webcam.maximumWidth = Float($0)
+                            configuration.scene.webcam.minimumWidth = min(configuration.scene.webcam.minimumWidth, Float($0))
+                        }
+                    ), in: 0.08...min(0.6, 0.82 * Double(configuration.scene.outputHeight) / Double(max(configuration.scene.outputWidth, 1))), step: 0.01)
+                    Text("\(Int(configuration.scene.webcam.maximumWidth * 100))%")
+                        .font(.system(.body, design: .monospaced)).frame(width: 46)
+                }
+            }
+        }
+    }
+
     private func obsAudioLevelMeter(_ decibels: Double, connected: Bool) -> some View {
         let fraction = connected ? max(0, min(1, (decibels + 60) / 60)) : 0
         return HStack(spacing: 10) {
@@ -2073,6 +2267,91 @@ struct DashboardView: View {
         let obs = obsClient
         let installedOBS = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.obsproject.obs-studio")
         return VStack(spacing: 14) {
+            SettingsCard(title: "Chat, donations and web overlays", subtitle: "Paste a browser-source link, then drag and resize its fixed zone on the output canvas.") {
+                Text("Each rectangle is a permanent area of the finished video. Switching windows, capture modes or displays never moves it.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                WebOverlayLayoutEditor(overlays: Binding(
+                    get: { configuration.scene.webOverlays },
+                    set: { configuration.scene.webOverlays = $0 }
+                ), selectedID: $selectedWebOverlayID,
+                    outputAspect: CGFloat(configuration.scene.outputWidth) / CGFloat(max(configuration.scene.outputHeight, 1)))
+                ForEach(configuration.scene.webOverlays) { overlay in
+                    let overlapsAnotherSource = configuration.scene.webOverlays.contains {
+                        $0.id != overlay.id && $0.enabled && $0.frameRect.intersects(overlay.frameRect)
+                    }
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack {
+                            Toggle("Show", isOn: webOverlayBinding(overlay, \.enabled)).labelsHidden()
+                            TextField("Name, for example Chat or Donations", text: webOverlayBinding(overlay, \.name))
+                                .textFieldStyle(.roundedBorder)
+                            Button(role: .destructive) {
+                                configuration.scene.webOverlays.removeAll(where: { $0.id == overlay.id })
+                            } label: { Image(systemName: "trash") }
+                            .buttonStyle(.bordered)
+                        }
+                        TextField("https://…", text: webOverlayBinding(overlay, \.url))
+                            .textFieldStyle(.roundedBorder)
+                            .textContentType(.URL)
+                        if !overlay.url.isEmpty && !overlay.url.hasPrefix("https://")
+                            && !overlay.url.hasPrefix("http://localhost")
+                            && !overlay.url.hasPrefix("http://127.0.0.1") {
+                            Text("Use an HTTPS link or a local HTTP address.")
+                                .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                        }
+                        HStack {
+                            Menu("Snap zone to…") {
+                                ForEach(OverlayAnchor.allCases) { anchor in
+                                    Button(anchor.title) {
+                                        var overlays = configuration.scene.webOverlays
+                                        guard let index = overlays.firstIndex(where: { $0.id == overlay.id }) else { return }
+                                        overlays[index].anchor = anchor
+                                        overlays[index].positionXPreference = nil
+                                        overlays[index].positionYPreference = nil
+                                        configuration.scene.webOverlays = overlays
+                                    }
+                                }
+                            }
+                            Text("X \(Int(overlay.frameRect.minX * 100))%  ·  Y \(Int(overlay.frameRect.minY * 100))%")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Toggle("Allow overlap with other web sources", isOn: webOverlayBinding(overlay, \.allowsOverlap))
+                            .toggleStyle(.switch)
+                        if overlapsAnotherSource && !overlay.allowsOverlap {
+                            Label("This fixed zone overlaps another source. Move or resize a zone on the canvas, or allow overlap.", systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 11)).foregroundStyle(Color.labOrange)
+                        }
+                        HStack {
+                            Text("Width")
+                            Slider(value: webOverlayFloatBinding(overlay, \.width), in: 0.08...0.8)
+                            Text("\(Int(overlay.width * 100))%")
+                            Text("Height")
+                            Slider(value: webOverlayFloatBinding(overlay, \.height), in: 0.08...0.8)
+                            Text("\(Int(overlay.height * 100))%")
+                        }
+                        .font(.system(size: 11))
+                    }
+                    .padding(12)
+                    .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10)
+                        .stroke(selectedWebOverlayID == overlay.id ? Color.labBlue : Color.clear, lineWidth: 2))
+                }
+                HStack {
+                    Button("Add chat") {
+                        addWebOverlay(name: "Chat", anchor: .topRight, width: 0.24, height: 0.52)
+                    }
+                    Button("Add donations") {
+                        addWebOverlay(name: "Donations", anchor: .topCenter, width: 0.36, height: 0.18)
+                    }
+                    Button("Add web source") {
+                        addWebOverlay(name: "Web source", anchor: .bottomRight, width: 0.24, height: 0.24)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(configuration.scene.webOverlays.count >= 8)
+                Text("Sources use HTTPS links or local HTTP addresses and render inside Screen Motion Lab. Up to eight can be active.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
             SettingsCard(title: "OBS Studio", subtitle: "Connect through OBS WebSocket to verify compatibility, inspect scenes and control scene items on demand.") {
                 HStack(spacing: 10) {
                     Circle().fill(obs.isConnected ? Color.labGreen : Color.labMuted).frame(width: 8, height: 8)
@@ -2282,6 +2561,42 @@ struct DashboardView: View {
                 }
             }
         }
+    }
+
+    private func addWebOverlay(name: String, anchor: OverlayAnchor, width: Float, height: Float) {
+        var overlays = configuration.scene.webOverlays
+        guard overlays.count < 8 else { return }
+        var overlay = WebOverlayConfiguration(name: name)
+        overlay.anchor = anchor
+        overlay.width = width
+        overlay.height = height
+        overlays.append(overlay)
+        configuration.scene.webOverlays = overlays
+        selectedWebOverlayID = overlay.id
+    }
+
+    private func webOverlayBinding<Value>(_ overlay: WebOverlayConfiguration, _ keyPath: WritableKeyPath<WebOverlayConfiguration, Value>) -> Binding<Value> {
+        Binding(
+            get: { configuration.scene.webOverlays.first(where: { $0.id == overlay.id })?[keyPath: keyPath] ?? overlay[keyPath: keyPath] },
+            set: { value in
+                var overlays = configuration.scene.webOverlays
+                guard let index = overlays.firstIndex(where: { $0.id == overlay.id }) else { return }
+                overlays[index][keyPath: keyPath] = value
+                configuration.scene.webOverlays = overlays
+            }
+        )
+    }
+
+    private func webOverlayFloatBinding(_ overlay: WebOverlayConfiguration, _ keyPath: WritableKeyPath<WebOverlayConfiguration, Float>) -> Binding<Double> {
+        Binding(
+            get: { Double(configuration.scene.webOverlays.first(where: { $0.id == overlay.id })?[keyPath: keyPath] ?? overlay[keyPath: keyPath]) },
+            set: { value in
+                var overlays = configuration.scene.webOverlays
+                guard let index = overlays.firstIndex(where: { $0.id == overlay.id }) else { return }
+                overlays[index][keyPath: keyPath] = Float(value)
+                configuration.scene.webOverlays = overlays
+            }
+        )
     }
 
     private var privacyPanel: some View {
@@ -2586,13 +2901,354 @@ struct DashboardView: View {
         case .appearance: "Style the final frame and window treatment"
         case .output: "Manage the destinations for your finished video"
         case .audio: "Control the sound sent alongside the OBS video source"
-        case .integrations: "Connect OBS Studio and inspect the local output server"
+        case .webcam: "Place your camera alongside screens and applications"
+        case .integrations: "Place chat, donation and other browser sources on the output"
         case .privacy: "Protect private windows and sensitive contexts"
         case .hotkeys: "Assign and validate global keyboard shortcuts"
         case .performance: "Monitor frame rate, latency and resource use"
         case .diagnostics: "Inspect and export recent local events"
         case .general: "Set launch and capture behavior"
         }
+    }
+}
+
+private struct WebOverlayLayoutEditor: View {
+    @Binding var overlays: [WebOverlayConfiguration]
+    @Binding var selectedID: UUID?
+    let outputAspect: CGFloat
+
+    var body: some View {
+        let aspect = max(outputAspect, 0.4)
+        let canvasWidth = min(640, 420 * aspect)
+        let canvasHeight = canvasWidth / aspect
+        GeometryReader { geometry in
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(Color.labControlSurface)
+                Path { path in
+                    for fraction in [CGFloat(1) / 3, CGFloat(2) / 3] {
+                        path.move(to: CGPoint(x: geometry.size.width * fraction, y: 0))
+                        path.addLine(to: CGPoint(x: geometry.size.width * fraction, y: geometry.size.height))
+                        path.move(to: CGPoint(x: 0, y: geometry.size.height * fraction))
+                        path.addLine(to: CGPoint(x: geometry.size.width, y: geometry.size.height * fraction))
+                    }
+                }
+                .stroke(Color.labSeparator, lineWidth: 1)
+                if overlays.isEmpty {
+                    Text("Add a chat, donation or other web source to place it here")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                ForEach($overlays) { $overlay in
+                    WebOverlayCanvasItem(overlay: $overlay, canvasSize: geometry.size,
+                        isSelected: selectedID == overlay.id,
+                        hasConflict: overlays.contains {
+                            $0.id != overlay.id && $0.enabled && $0.frameRect.intersects(overlay.frameRect)
+                                && (!$0.allowsOverlap || !overlay.allowsOverlap)
+                        },
+                        onSelect: { selectedID = overlay.id })
+                }
+            }
+            .overlay(Rectangle().stroke(Color.labSeparator, lineWidth: 1))
+            .clipped()
+        }
+        .frame(width: canvasWidth, height: canvasHeight)
+        .accessibilityLabel("Fixed browser source zones on output canvas")
+    }
+}
+
+private struct WebOverlayCanvasItem: View {
+    @Binding var overlay: WebOverlayConfiguration
+    let canvasSize: CGSize
+    let isSelected: Bool
+    let hasConflict: Bool
+    let onSelect: () -> Void
+    @State private var moveStart: WebOverlayConfiguration?
+    @State private var resizeStart: WebOverlayConfiguration?
+
+    var body: some View {
+        let rect = overlay.frameRect
+        let width = rect.width * canvasSize.width
+        let height = rect.height * canvasSize.height
+        RoundedRectangle(cornerRadius: 5)
+            .fill(hasConflict ? Color.labOrange.opacity(0.36) : Color.labBlue.opacity(overlay.enabled ? 0.34 : 0.14))
+            .overlay {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(overlay.name.isEmpty ? "Web source" : overlay.name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                    if height > 38 {
+                        Text("\(Int(overlay.width * 100)) × \(Int(overlay.height * 100))%")
+                            .font(.system(size: 9, design: .monospaced))
+                    }
+                }
+                .foregroundStyle(Color.primary)
+                .padding(6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .overlay(RoundedRectangle(cornerRadius: 5)
+                .strokeBorder(hasConflict ? Color.labOrange : (isSelected ? Color.labBlue : Color.labSeparator),
+                              lineWidth: isSelected ? 2 : 1))
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+            .gesture(DragGesture(minimumDistance: 2).onChanged { value in
+                onSelect()
+                let original = moveStart ?? overlay
+                if moveStart == nil { moveStart = original }
+                var next = original
+                let originalRect = original.frameRect
+                next.place(center: CGPoint(
+                    x: originalRect.midX + value.translation.width / canvasSize.width,
+                    y: originalRect.midY + value.translation.height / canvasSize.height))
+                overlay = next
+            }.onEnded { _ in moveStart = nil })
+            .overlay(alignment: .bottomTrailing) {
+                if isSelected {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 22, height: 22)
+                        .background(Color.labBlue, in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 1).onChanged { value in
+                            let original = resizeStart ?? overlay
+                            if resizeStart == nil { resizeStart = original }
+                            let originalRect = original.frameRect
+                            var next = original
+                            let newWidth = min(max(CGFloat(original.width) + value.translation.width / canvasSize.width, 0.08),
+                                               min(0.8, 0.975 - originalRect.minX))
+                            let newHeight = min(max(CGFloat(original.height) + value.translation.height / canvasSize.height, 0.08),
+                                                min(0.8, 0.975 - originalRect.minY))
+                            next.width = Float(newWidth)
+                            next.height = Float(newHeight)
+                            next.place(center: CGPoint(x: originalRect.minX + newWidth / 2,
+                                                       y: originalRect.minY + newHeight / 2))
+                            overlay = next
+                        }.onEnded { _ in resizeStart = nil })
+                        .accessibilityLabel("Resize \(overlay.name) zone")
+                }
+            }
+            .frame(width: width, height: height)
+            .position(x: rect.midX * canvasSize.width, y: rect.midY * canvasSize.height)
+            .accessibilityLabel("\(overlay.name) fixed zone")
+    }
+}
+
+private func webcamCameraAspect(session: AVCaptureSession, frame: CVPixelBuffer? = nil) -> CGFloat {
+    if let frame {
+        return CGFloat(CVPixelBufferGetWidth(frame)) / CGFloat(max(CVPixelBufferGetHeight(frame), 1))
+    }
+    guard let input = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput }).first else {
+        return 16.0 / 9.0
+    }
+    let dimensions = CMVideoFormatDescriptionGetDimensions(input.device.activeFormat.formatDescription)
+    return CGFloat(dimensions.width) / CGFloat(max(dimensions.height, 1))
+}
+
+private struct WebcamCroppedLivePreview: View {
+    let session: AVCaptureSession
+    let sourceCrop: CGRect
+
+    var body: some View {
+        GeometryReader { geometry in
+            let fullWidth = geometry.size.width / max(sourceCrop.width, 0.01)
+            let fullHeight = geometry.size.height / max(sourceCrop.height, 0.01)
+            WebcamLivePreview(session: session, guideEnabled: false, showsEntireFrame: true)
+                .frame(width: fullWidth, height: fullHeight)
+                .position(x: fullWidth * (0.5 - sourceCrop.minX),
+                          y: fullHeight * (0.5 - sourceCrop.minY))
+        }
+        .clipped()
+    }
+}
+
+private struct WebcamCropEditor: View {
+    enum Edge: CaseIterable { case left, right, top, bottom }
+
+    let session: AVCaptureSession
+    @Binding var webcam: WebcamConfiguration
+    @State private var dragStart: WebcamConfiguration?
+    @State private var moveStart: WebcamConfiguration?
+
+    private var cameraAspect: CGFloat {
+        webcamCameraAspect(session: session)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let aspect = max(cameraAspect, 0.5)
+            let imageHeight = min(geometry.size.height, geometry.size.width / aspect)
+            let imageWidth = imageHeight * aspect
+            let left = CGFloat(webcam.cropLeft) * imageWidth
+            let right = CGFloat(webcam.cropRight) * imageWidth
+            let top = CGFloat(webcam.cropTop) * imageHeight
+            let bottom = CGFloat(webcam.cropBottom) * imageHeight
+            let cropWidth = imageWidth - left - right
+            let cropHeight = imageHeight - top - bottom
+            ZStack(alignment: .topLeading) {
+                WebcamLivePreview(session: session, guideEnabled: webcam.faceGuideEnabled,
+                                  showsEntireFrame: true)
+                    .frame(width: imageWidth, height: imageHeight)
+                Color.black.opacity(0.62).frame(width: left, height: imageHeight)
+                    .position(x: left / 2, y: imageHeight / 2)
+                Color.black.opacity(0.62).frame(width: right, height: imageHeight)
+                    .position(x: imageWidth - right / 2, y: imageHeight / 2)
+                Color.black.opacity(0.62).frame(width: cropWidth, height: top)
+                    .position(x: left + cropWidth / 2, y: top / 2)
+                Color.black.opacity(0.62).frame(width: cropWidth, height: bottom)
+                    .position(x: left + cropWidth / 2, y: imageHeight - bottom / 2)
+                Rectangle().stroke(Color.white, lineWidth: 2)
+                    .frame(width: cropWidth, height: cropHeight)
+                    .position(x: left + cropWidth / 2, y: top + cropHeight / 2)
+                Color.clear
+                    .frame(width: max(cropWidth - 16, 1), height: max(cropHeight - 16, 1))
+                    .contentShape(Rectangle())
+                    .position(x: left + cropWidth / 2, y: top + cropHeight / 2)
+                    .gesture(DragGesture(minimumDistance: 2).onChanged { value in
+                        let original = moveStart ?? webcam
+                        if moveStart == nil { moveStart = original }
+                        var next = original
+                        let requestedX = Float(value.translation.width / imageWidth)
+                        let requestedY = Float(value.translation.height / imageHeight)
+                        let horizontal = min(max(requestedX,
+                            max(-original.cropLeft, original.cropRight - 0.45)),
+                            min(0.45 - original.cropLeft, original.cropRight))
+                        let vertical = min(max(requestedY,
+                            max(-original.cropTop, original.cropBottom - 0.45)),
+                            min(0.45 - original.cropTop, original.cropBottom))
+                        next.cropLeft = original.cropLeft + horizontal
+                        next.cropRight = original.cropRight - horizontal
+                        next.cropTop = original.cropTop + vertical
+                        next.cropBottom = original.cropBottom - vertical
+                        webcam = next
+                    }.onEnded { _ in moveStart = nil })
+                    .accessibilityLabel("Drag selected camera area")
+                ForEach(Edge.allCases, id: \.self) { edge in
+                    cropHandle(edge, imageWidth: imageWidth, imageHeight: imageHeight,
+                               left: left, right: right, top: top, bottom: bottom)
+                }
+            }
+            .frame(width: imageWidth, height: imageHeight)
+            .background(Color.black)
+            .clipShape(Rectangle())
+            .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+        }
+        .frame(height: 330)
+        .accessibilityLabel("Camera crop editor. Drag a white edge to resize or drag inside the frame to move the crop.")
+    }
+
+    private func cropHandle(_ edge: Edge, imageWidth: CGFloat, imageHeight: CGFloat,
+                            left: CGFloat, right: CGFloat, top: CGFloat, bottom: CGFloat) -> some View {
+        let x: CGFloat = switch edge {
+        case .left: left
+        case .right: imageWidth - right
+        case .top, .bottom: left + (imageWidth - left - right) / 2
+        }
+        let y: CGFloat = switch edge {
+        case .top: top
+        case .bottom: imageHeight - bottom
+        case .left, .right: top + (imageHeight - top - bottom) / 2
+        }
+        return Capsule()
+            .fill(Color.white)
+            .frame(width: edge == .left || edge == .right ? 6 : 38,
+                   height: edge == .left || edge == .right ? 38 : 6)
+            .frame(width: 42, height: 42)
+            .contentShape(Rectangle())
+            .position(x: x, y: y)
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                let original = dragStart ?? webcam
+                if dragStart == nil { dragStart = original }
+                var next = original
+                switch edge {
+                case .left:
+                    next.cropLeft = min(max(original.cropLeft + Float(value.translation.width / imageWidth), 0), 0.45)
+                case .right:
+                    next.cropRight = min(max(original.cropRight - Float(value.translation.width / imageWidth), 0), 0.45)
+                case .top:
+                    next.cropTop = min(max(original.cropTop + Float(value.translation.height / imageHeight), 0), 0.45)
+                case .bottom:
+                    next.cropBottom = min(max(original.cropBottom - Float(value.translation.height / imageHeight), 0), 0.45)
+                }
+                webcam = next
+            }.onEnded { _ in dragStart = nil })
+            .accessibilityLabel("Drag \(String(describing: edge)) crop edge")
+    }
+}
+
+private struct WebcamPlacementShape: Shape {
+    let shape: WebcamShape
+
+    func path(in rect: CGRect) -> Path {
+        switch shape {
+        case .original, .square:
+            return Path(rect)
+        case .rounded:
+            return Path(roundedRect: rect, cornerRadius: min(rect.width, rect.height) * 0.16)
+        case .circle:
+            return Path(ellipseIn: rect)
+        case .star:
+            var path = Path()
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let radius = min(rect.width, rect.height) / 2
+            for index in 0..<10 {
+                let angle = -CGFloat.pi / 2 + CGFloat(index) * CGFloat.pi / 5
+                let length = radius * (index.isMultiple(of: 2) ? 1 : 0.46)
+                let point = CGPoint(x: center.x + cos(angle) * length, y: center.y + sin(angle) * length)
+                if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
+            }
+            path.closeSubpath()
+            return path
+        }
+    }
+}
+
+private struct WebcamLivePreview: NSViewRepresentable {
+    let session: AVCaptureSession
+    let guideEnabled: Bool
+    var showsEntireFrame = false
+
+    func makeNSView(context: Context) -> WebcamPreviewNSView {
+        WebcamPreviewNSView(session: session)
+    }
+
+    func updateNSView(_ view: WebcamPreviewNSView, context: Context) {
+        view.guideEnabled = guideEnabled
+        view.showsEntireFrame = showsEntireFrame
+    }
+}
+
+private final class WebcamPreviewNSView: NSView {
+    private let previewLayer: AVCaptureVideoPreviewLayer
+    private let guideLayer = CAShapeLayer()
+    var guideEnabled = true { didSet { guideLayer.isHidden = !guideEnabled } }
+    var showsEntireFrame = false {
+        didSet { previewLayer.videoGravity = showsEntireFrame ? .resizeAspect : .resizeAspectFill }
+    }
+
+    init(session: AVCaptureSession) {
+        previewLayer = AVCaptureVideoPreviewLayer(session: session)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        previewLayer.videoGravity = .resizeAspectFill
+        layer?.addSublayer(previewLayer)
+        guideLayer.fillColor = NSColor.clear.cgColor
+        guideLayer.strokeColor = NSColor.systemGreen.cgColor
+        guideLayer.lineWidth = 3
+        guideLayer.lineDashPattern = [7, 5]
+        layer?.addSublayer(guideLayer)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        previewLayer.frame = bounds
+        guideLayer.frame = bounds
+        let radius = min(bounds.width * 0.27, bounds.height * 0.4)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        guideLayer.path = CGPath(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                  width: radius * 2, height: radius * 2), transform: nil)
     }
 }
 

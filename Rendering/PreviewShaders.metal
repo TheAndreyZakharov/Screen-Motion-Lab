@@ -94,6 +94,21 @@ float4 finishOutput(float4 color, constant PreviewUniforms& uniforms) {
     return color;
 }
 
+float frameCornerCoverage(float2 uv, float radiusY, float outputAspect) {
+    if (radiusY <= 0.0) return 1.0;
+    float2 radii = float2(radiusY / max(outputAspect, 0.001), radiusY);
+    float2 nearest = clamp(uv, radii, 1.0 - radii);
+    float edge = length((uv - nearest) * float2(outputAspect, 1.0)) - radiusY;
+    float feather = max(fwidth(edge), 0.00001);
+    return 1.0 - smoothstep(-feather, feather, edge);
+}
+
+float4 finishFrameOutput(float4 color, float2 uv, constant PreviewUniforms& uniforms) {
+    float4 result = finishOutput(color, uniforms);
+    result.rgb *= frameCornerCoverage(uv, uniforms.windowStyle.z, uniforms.windowStyle.w);
+    return result;
+}
+
 float4 decodeFrameSample(float4 color, constant PreviewUniforms& uniforms) {
     if (uniforms.colorSpace.x > 0.5) color.rgb = pqToLinear(color.rgb);
     else if (uniforms.colorSpace.y > 0.5) color.rgb = sdrToLinearP3(color.rgb);
@@ -206,6 +221,87 @@ vertex PreviewVertex previewVertex(uint vertexID [[vertex_id]]) {
     out.position = float4(positions[vertexID], 0.0, 1.0);
     out.uv = coordinates[vertexID];
     return out;
+}
+
+struct LiveOverlayUniforms {
+    float4 rect;       // normalized output rectangle, top-left origin
+    float4 crop;       // normalized source crop
+    uint shape;
+    uint outputMode;  // 0 sRGB, 1 Display P3, 2 HDR PQ
+    float cornerRadius;
+    float padding;
+    float frameCornerRadius;
+    float outputAspect;
+};
+
+fragment float4 liveOverlayFragment(
+    PreviewVertex in [[stage_in]],
+    texture2d<float> overlay [[texture(0)]],
+    constant LiveOverlayUniforms& parameters [[buffer(0)]]
+) {
+    constexpr sampler sampler2d(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 local = (in.uv - parameters.rect.xy) / parameters.rect.zw;
+    if (any(local < float2(0.0)) || any(local > float2(1.0))) discard_fragment();
+    float2 centered = local * 2.0 - 1.0;
+    float coverage = 1.0;
+    if (parameters.shape == 1) {
+        float radius = clamp(parameters.cornerRadius, 0.0, 0.5);
+        float2 q = abs(centered) - (1.0 - radius);
+        float edge = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+        float feather = max(fwidth(edge), 0.001);
+        coverage = 1.0 - smoothstep(-feather, feather, edge);
+    } else if (parameters.shape == 2) {
+        float edge = length(centered) - 1.0;
+        float feather = max(fwidth(edge), 0.001);
+        coverage = 1.0 - smoothstep(-feather, feather, edge);
+    } else if (parameters.shape == 3) {
+        float edgeDistance = 2.0;
+        bool inside = false;
+        for (int cornerIndex = 0; cornerIndex < 10; ++cornerIndex) {
+            float angleA = -1.5707963 + float(cornerIndex) * 0.62831853;
+            float angleB = angleA + 0.62831853;
+            float radiusA = cornerIndex % 2 == 0 ? 1.0 : 0.46;
+            float radiusB = cornerIndex % 2 == 0 ? 0.46 : 1.0;
+            float2 a = float2(cos(angleA), sin(angleA)) * radiusA;
+            float2 b = float2(cos(angleB), sin(angleB)) * radiusB;
+            float2 segment = b - a;
+            float t = clamp(dot(centered - a, segment) / dot(segment, segment), 0.0, 1.0);
+            edgeDistance = min(edgeDistance, length(centered - (a + t * segment)));
+            if ((a.y > centered.y) != (b.y > centered.y)
+                && centered.x < (b.x - a.x) * (centered.y - a.y) / (b.y - a.y) + a.x) {
+                inside = !inside;
+            }
+        }
+        float edge = inside ? -edgeDistance : edgeDistance;
+        float feather = max(fwidth(edge), 0.001);
+        coverage = 1.0 - smoothstep(-feather, feather, edge);
+    }
+    float2 uv = parameters.crop.xy + local * parameters.crop.zw;
+    float4 color;
+    if (parameters.padding > 0.0) {
+        float4 sum = float4(0.0);
+        float weightSum = 0.0;
+        for (int y = -3; y <= 3; ++y) {
+            for (int x = -3; x <= 3; ++x) {
+                float weight = exp(-float(x * x + y * y) / 7.0);
+                float2 sampleUV = clamp(uv + float2(x, y) * parameters.padding / 3.0,
+                    parameters.crop.xy, parameters.crop.xy + parameters.crop.zw);
+                sum += overlay.sample(sampler2d, sampleUV) * weight;
+                weightSum += weight;
+            }
+        }
+        color = sum / weightSum;
+    } else {
+        color = overlay.sample(sampler2d, uv);
+    }
+    color.rgb /= max(color.a, 0.0001);
+    if (parameters.outputMode == 1) {
+        color.rgb = linearToSRGB(sdrToLinearP3(color.rgb));
+    } else if (parameters.outputMode == 2) {
+        color.rgb = linearToPQ(sdrToLinearP3(color.rgb) * 0.0203);
+    }
+    color.a *= coverage * frameCornerCoverage(in.uv, parameters.frameCornerRadius, parameters.outputAspect);
+    return color;
 }
 
 float4 unblurredBackgroundPixel(
@@ -404,14 +500,14 @@ fragment float4 previewFragment(
             ? sdrToLinearP3(float3(0.075, 0.085, 0.105))
             : float3(0.075, 0.085, 0.105);
         if (uniforms.colorSpace.x > 0.5) neutral *= 0.0203;
-        return finishOutput(float4(neutral, 1.0), uniforms);
+        return finishFrameOutput(float4(neutral, 1.0), in.uv, uniforms);
     }
     if (uniforms.safety.x == 0) {
-        return finishOutput(backgroundPixel(in.uv, backgroundImage, uniforms), uniforms);
+        return finishFrameOutput(backgroundPixel(in.uv, backgroundImage, uniforms), in.uv, uniforms);
     }
     const bool windowComposition = uniforms.modes.y == 1 && uniforms.maskCounts.y > 0;
     if (uniforms.modes.y == 1 && !windowComposition) {
-        return finishOutput(backgroundPixel(in.uv, backgroundImage, uniforms), uniforms);
+        return finishFrameOutput(backgroundPixel(in.uv, backgroundImage, uniforms), in.uv, uniforms);
     }
     const float outputAspect = uniforms.aspects.x;
     const float4 foreground = windowComposition ? uniforms.foreground : float4(0.0, 0.0, 1.0, 1.0);
@@ -445,13 +541,13 @@ fragment float4 previewFragment(
     const float2 cameraCenter = clamp(uniforms.camera.yz, float2(0.0), float2(1.0));
     const float2 cameraUV = (in.uv - float2(0.5)) / zoom + cameraCenter;
     if (any(cameraUV < float2(0.0)) || any(cameraUV > float2(1.0))) {
-        return finishOutput(backgroundPixel(in.uv, backgroundImage, uniforms), uniforms);
+        return finishFrameOutput(backgroundPixel(in.uv, backgroundImage, uniforms), in.uv, uniforms);
     }
 
     const float2 compositionUV = (cameraUV - origin) / contentSize;
     const bool withinSource = all(compositionUV >= float2(0.0)) && all(compositionUV <= float2(1.0));
     if (!withinSource) {
-        return finishOutput(backgroundPixel(in.uv, backgroundImage, uniforms), uniforms);
+        return finishFrameOutput(backgroundPixel(in.uv, backgroundImage, uniforms), in.uv, uniforms);
     }
     const float2 sourceUV = foreground.xy + compositionUV * foreground.zw;
 
@@ -519,7 +615,7 @@ fragment float4 previewFragment(
                 sourceColor.rgb = mix(sourceColor.rgb, uniforms.borderColor.rgb, highlight);
             }
         }
-        return finishOutput(compositeCursor(sourceColor, sourceUV, contentSize, foreground, cursorImage, uniforms), uniforms);
+        return finishFrameOutput(compositeCursor(sourceColor, sourceUV, contentSize, foreground, cursorImage, uniforms), in.uv, uniforms);
     }
 
     const float2 outputSize = float2(uniforms.camera.w * outputAspect, uniforms.camera.w);
@@ -546,7 +642,7 @@ fragment float4 previewFragment(
     if (borderWidth > 0.0 && distance < 0.0 && distance > -borderWidth) {
         composed = mix(composed, uniforms.borderColor, 0.75);
     }
-    return finishOutput(compositeCursor(composed, sourceUV, contentSize, foreground, cursorImage, uniforms), uniforms);
+    return finishFrameOutput(compositeCursor(composed, sourceUV, contentSize, foreground, cursorImage, uniforms), in.uv, uniforms);
 }
 
 fragment float4 presentFragment(

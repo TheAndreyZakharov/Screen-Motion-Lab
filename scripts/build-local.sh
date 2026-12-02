@@ -59,6 +59,7 @@ set_plist_value() {
 set_plist_value SMLLocalPersonalBuild bool true
 set_plist_value NSScreenCaptureUsageDescription string "Screen Motion Lab captures only the screen or window you select to create a live video output."
 set_plist_value NSAudioCaptureUsageDescription string "Screen Motion Lab captures system playback only when you enable system audio for OBS."
+set_plist_value NSCameraUsageDescription string "Screen Motion Lab uses the camera only when you enable the webcam layer or webcam-only mode."
 
 echo "Built with a local ad-hoc signature. No certificate, Developer ID, Apple Developer Team, notarization, or public-release credentials are used."
 echo "Core Media I/O activation may be restricted by macOS signing requirements; use the OBS virtual-camera route for this local build."

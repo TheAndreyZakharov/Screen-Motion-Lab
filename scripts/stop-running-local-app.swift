@@ -24,6 +24,16 @@ while running.contains(where: { !$0.isTerminated }) && Date() < deadline {
     Thread.sleep(forTimeInterval: 0.1)
 }
 if running.contains(where: { !$0.isTerminated }) {
-    fputs("Screen Motion Lab is still running. Quit it from its menu, then rebuild; the existing build was preserved.\n", stderr)
-    exit(1)
+    print("The local app did not quit in time; closing that exact bundle now…")
+    for application in running where !application.isTerminated {
+        _ = application.forceTerminate()
+    }
+    let forceDeadline = Date().addingTimeInterval(5)
+    while running.contains(where: { !$0.isTerminated }) && Date() < forceDeadline {
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    if running.contains(where: { !$0.isTerminated }) {
+        fputs("Screen Motion Lab is still running. The existing build was preserved.\n", stderr)
+        exit(1)
+    }
 }
