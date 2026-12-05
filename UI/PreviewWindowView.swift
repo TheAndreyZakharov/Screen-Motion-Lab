@@ -114,6 +114,21 @@ struct PreviewWindowView: View {
     }
 }
 
+struct WindowPinToggle: View {
+    @Binding var isPinned: Bool
+
+    var body: some View {
+        Toggle(isOn: $isPinned) {
+            Image(systemName: isPinned ? "pin.fill" : "pin")
+                .font(.system(size: 11, weight: .medium))
+        }
+        .toggleStyle(.button)
+        .controlSize(.mini)
+        .help("Always on top")
+        .accessibilityLabel("Always on top")
+    }
+}
+
 struct PreviewWindowLevel: NSViewRepresentable {
     let isOnTop: Bool
 

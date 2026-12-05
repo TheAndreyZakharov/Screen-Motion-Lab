@@ -102,9 +102,8 @@ struct LiveChecksWindow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Toggle("Always on top", isOn: $alwaysOnTop)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11))
+            WindowPinToggle(isPinned: $alwaysOnTop)
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.horizontal, 8)
             Divider()
             ScrollView {
@@ -128,20 +127,24 @@ struct MicrophoneMonitorControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Picker("Input", selection: $configuration.scene.microphoneDeviceID) {
-                    Text("System default").tag(String?.none)
-                    ForEach(model.availableMicrophones) { device in
-                        Text(device.name).tag(Optional(device.id))
-                    }
-                }
+            HStack(spacing: 12) {
                 Button(monitor.isRunning || monitor.isStarting ? "Stop listening" : "Listen to microphone") {
                     model.performShortcut(.toggleMicrophoneMonitoring)
                 }
+                Toggle("Mono monitoring", isOn: Binding(
+                    get: { monitor.usesMono },
+                    set: { enabled in
+                        Task { await monitor.setMono(enabled, deviceUID: configuration.scene.microphoneDeviceID) }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .disabled(monitor.isStarting)
             }
             Picker("Listen on", selection: Binding(
                 get: { monitor.selectedOutputUID },
-                set: { monitor.selectOutput($0) }
+                set: { uid in
+                    Task { await monitor.selectOutput(uid, deviceUID: configuration.scene.microphoneDeviceID) }
+                }
             )) {
                 Text("System default").tag(String?.none)
                 ForEach(monitor.outputDevices) { device in

@@ -188,6 +188,7 @@ struct DashboardView: View {
     @AppStorage("screenMotionLab.advancedSettingsEnabled") private var advancedSettingsEnabled = false
     @AppStorage("screenMotionLab.interfaceAppearance") private var interfaceAppearanceRawValue = InterfaceAppearance.system.rawValue
     @AppStorage(ScreenMotionLabApplicationDelegate.hidesDockIconOnCloseKey) private var hidesDockIconOnClose = false
+    @AppStorage("screenMotionLab.sidebarCollapsed") private var sidebarCollapsed = false
     @State private var selection: LabSection = .dashboard
     @State private var advancedNavigationExpanded = false
     @State private var renameProfilePresented = false
@@ -215,12 +216,31 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rectangle().fill(Color.labSeparator).frame(width: 1)
-            dashboard
+        VStack(spacing: 0) {
+            if sidebarCollapsed {
+                sidebarHeader
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(Color.labSidebar)
+                Divider()
+            }
+            HStack(spacing: 0) {
+                if !sidebarCollapsed {
+                    sidebar
+                    Rectangle().fill(Color.labSeparator).frame(width: 1)
+                }
+                dashboard
+            }
+            if sidebarCollapsed {
+                Divider()
+                sidebarStatus
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.labSidebar)
+            }
         }
-        .frame(minWidth: 1080, minHeight: 700)
+        .frame(minWidth: 1080, minHeight: 440)
         .background(Color.labBackground)
         .sheet(isPresented: Binding(
             get: { model.manualSourcePickerPresented },
@@ -303,96 +323,150 @@ struct DashboardView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(LinearGradient(colors: [Color.labBlue, Color.labViolet], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: "viewfinder")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: 38, height: 38)
+        VStack(alignment: .leading, spacing: 10) {
+            sidebarHeader
+                .padding(.horizontal, 13)
+                .padding(.top, 14)
+                .fixedSize(horizontal: false, vertical: true)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("SCREEN MOTION")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .tracking(0.7)
-                    Text("LAB")
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .tracking(2.4)
-                        .foregroundStyle(.secondary)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    sidebarNavigation
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
                 }
+                .onChange(of: selection) { _, section in
+                    withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(section) }
+                }
+                .frame(maxHeight: .infinity)
             }
 
-            .padding(.horizontal, 5)
+            sidebarStatus
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 218)
+        .background(Color.labSidebar)
+    }
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text("WORKSPACE")
+    private var sidebarHeader: some View {
+        HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(LinearGradient(colors: [.labBlue, .labViolet], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Image(systemName: "viewfinder")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 35, height: 35)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("SCREEN MOTION")
                     .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .tracking(1.2)
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 5)
-
-                sectionButton(.dashboard)
-                sectionButton(.checks)
-                sectionButton(.output)
-                sectionButton(.audio)
-                sectionButton(.webcam)
-                sectionButton(.integrations)
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        advancedNavigationExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .rotationEffect(.degrees(advancedNavigationExpanded ? 90 : 0))
-                            .frame(width: 12)
-                        Image(systemName: "slider.horizontal.3")
-                            .frame(width: 19)
-                        Text("Advanced settings")
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                        Spacer(minLength: 0)
-                    }
+                    .tracking(0.7)
+                    .fixedSize()
+                Text("LAB")
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
+                    .tracking(2)
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                if advancedNavigationExpanded {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach([
-                            LabSection.scene,
-                            .camera,
-                            .appearance,
-                            .privacy,
-                            .hotkeys,
-                            .screenDeck,
-                            .performance,
-                            .diagnostics,
-                            .general
-                        ], id: \.self) { section in
-                            sectionButton(section, isNested: true)
-                        }
-                    }
-                    .padding(.leading, 8)
-                    .padding(.top, 5)
-                }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Screen Motion Lab")
 
-            Spacer()
+            if !sidebarCollapsed { Spacer(minLength: 0) }
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { sidebarCollapsed.toggle() }
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
+            .accessibilityLabel(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
+            if sidebarCollapsed { Spacer(minLength: 0) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(model.isCapturing ? Color.labGreen : Color.labMuted)
-                    .frame(width: 7, height: 7)
+    private var sidebarNavigation: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("WORKSPACE")
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .tracking(1.2)
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 5)
+
+            sectionButton(.dashboard)
+            sectionButton(.checks)
+            sectionButton(.output)
+            sectionButton(.audio)
+            sectionButton(.webcam)
+            sectionButton(.integrations)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    advancedNavigationExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(advancedNavigationExpanded ? 90 : 0))
+                        .frame(width: 12)
+                    Image(systemName: "slider.horizontal.3")
+                        .frame(width: 19)
+                    Text("Advanced settings")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if advancedNavigationExpanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach([
+                        LabSection.scene,
+                        .camera,
+                        .appearance,
+                        .privacy,
+                        .hotkeys,
+                        .screenDeck,
+                        .performance,
+                        .diagnostics,
+                        .general
+                    ], id: \.self) { section in
+                        sectionButton(section, isNested: true)
+                    }
+                }
+                .padding(.leading, 8)
+                .padding(.top, 5)
+            }
+        }
+    }
+
+    private var sidebarStatus: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(model.isCapturing ? Color.labGreen : Color.labMuted)
+                .frame(width: 7, height: 7)
+            if sidebarCollapsed {
+                Text(Self.hardwareSummary)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(model.isCapturing ? "OUTPUT ACTIVE" : "OUTPUT STOPPED")
                         .font(.system(size: 9, weight: .bold, design: .rounded))
@@ -402,16 +476,15 @@ struct DashboardView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                        .help("Chip and installed memory")
                 }
                 Spacer(minLength: 0)
             }
-            .padding(12)
-            .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 11))
         }
-        .padding(18)
-        .frame(width: 218)
-        .background(Color.labSidebar)
+        .padding(.horizontal, sidebarCollapsed ? 9 : 12)
+        .padding(.vertical, sidebarCollapsed ? 4 : 10)
+        .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 9))
+        .help("Chip and installed memory")
+        .accessibilityElement(children: .combine)
     }
 
     private func sectionButton(_ section: LabSection, isNested: Bool = false) -> some View {
@@ -433,8 +506,7 @@ struct DashboardView: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, isNested ? 2 : 0)
-        .disabled(section == .audio && !model.outputsSystemAudioToOBS)
-        .opacity(section == .audio && !model.outputsSystemAudioToOBS ? 0.42 : 1)
+        .id(section)
     }
 
     private var dashboard: some View {
@@ -2014,11 +2086,8 @@ struct DashboardView: View {
 
     private var audioControls: some View {
         VStack(spacing: 14) {
-            SettingsCard(title: "Microphone monitoring", subtitle: "Listen to your microphone through the Mac’s audio output.") {
-                MicrophoneMonitorControls(model: model, monitor: model.microphoneMonitor, configuration: configuration)
-            }
             if !model.outputsSystemAudioToOBS {
-                Label("Turn on computer audio in Output to unlock these controls.", systemImage: "speaker.slash")
+                Label("Turn on computer audio in Output to use the OBS audio controls.", systemImage: "speaker.slash")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
@@ -2099,69 +2168,76 @@ struct DashboardView: View {
                     connected: obsSystemAudioBridge.isActive
                 )
             }
-            SettingsCard(title: "Microphone", subtitle: "A separate OBS audio source with its own volume and channel routing.") {
-                Button(obsClient.microphoneIsMuted == true ? "Unmute broadcast microphone" : "Mute broadcast microphone",
-                       systemImage: obsClient.microphoneIsMuted == true ? "mic.slash" : "mic") {
-                    model.performShortcut(.toggleBroadcastMicrophoneMute)
-                }
-                .disabled(!model.canMuteBroadcastMicrophone || obsClient.isChangingMicrophoneMute)
-                Toggle("Add microphone automatically to OBS", isOn: Binding(
-                    get: { obsSystemAudioBridge.includesMicrophone },
-                    set: { enabled in Task { await model.setOBSIncludesMicrophone(enabled) } }
-                ))
-                .toggleStyle(.switch)
-                .disabled(!obsClient.isConnected)
-                if obsSystemAudioBridge.includesMicrophone {
-                    Picker("Microphone input", selection: Binding(
-                        get: { configuration.scene.microphoneDeviceID ?? "default" },
-                        set: { configuration.scene.microphoneDeviceID = $0 == "default" ? nil : $0 }
-                    )) {
-                        Text("System default").tag("default")
-                        ForEach(model.availableMicrophones) { microphone in
-                            Text(microphone.name).tag(microphone.id)
-                        }
+            .disabled(!model.outputsSystemAudioToOBS)
+            .opacity(model.outputsSystemAudioToOBS ? 1 : 0.55)
+            SettingsCard(title: "Microphone", subtitle: "Choose an input for OBS and local monitoring.") {
+                Picker("Microphone input", selection: $configuration.scene.microphoneDeviceID) {
+                    Text("System default").tag(String?.none)
+                    ForEach(model.availableMicrophones) { microphone in
+                        Text(microphone.name).tag(Optional(microphone.id))
                     }
-                    .frame(maxWidth: 340)
-                    .disabled(!obsClient.isConnected)
-                }
-                Picker("Microphone", selection: Binding(
-                    get: { model.obsMicrophoneChannelMode },
-                    set: { model.setOBSMicrophoneChannelMode($0) }
-                )) {
-                    ForEach(OBSMicrophoneChannelMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                    if let id = configuration.scene.microphoneDeviceID,
+                       !model.availableMicrophones.contains(where: { $0.id == id }) {
+                        Text("Previously selected microphone is unavailable").tag(Optional(id))
                     }
                 }
                 .frame(maxWidth: 340)
-                .disabled(!obsSystemAudioBridge.includesMicrophone || !obsClient.isConnected)
-                .opacity(obsSystemAudioBridge.includesMicrophone && obsClient.isConnected ? 1 : 0.42)
-                Text("If your microphone is heard in only one ear, select the channel carrying your voice. Mono sends that channel to both left and right.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 14) {
-                    Text("Microphone volume")
-                        .font(.system(size: 12, weight: .medium))
-                    Slider(value: Binding(
-                        get: { Double(model.obsMicrophoneVolumePercent) },
-                        set: { model.setOBSMicrophoneVolumePercent(Int($0.rounded())) }
-                    ), in: 0...200, step: 1)
-                    Text("\(model.obsMicrophoneVolumePercent)%")
-                        .font(.system(size: 12, design: .monospaced))
-                        .frame(width: 48, alignment: .trailing)
-                    Button("Reset") { model.setOBSMicrophoneVolumePercent(100) }
-                        .buttonStyle(.bordered)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Button(obsClient.microphoneIsMuted == true ? "Unmute broadcast microphone" : "Mute broadcast microphone",
+                           systemImage: obsClient.microphoneIsMuted == true ? "mic.slash" : "mic") {
+                        model.performShortcut(.toggleBroadcastMicrophoneMute)
+                    }
+                    .disabled(!model.canMuteBroadcastMicrophone || obsClient.isChangingMicrophoneMute)
+                    Toggle("Add microphone automatically to OBS", isOn: Binding(
+                        get: { obsSystemAudioBridge.includesMicrophone },
+                        set: { enabled in Task { await model.setOBSIncludesMicrophone(enabled) } }
+                    ))
+                    .toggleStyle(.switch)
+                    .disabled(!obsClient.isConnected)
+                    Picker("Broadcast channels", selection: Binding(
+                        get: { model.obsMicrophoneChannelMode },
+                        set: { model.setOBSMicrophoneChannelMode($0) }
+                    )) {
+                        ForEach(OBSMicrophoneChannelMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .frame(maxWidth: 340)
+                    .disabled(!obsSystemAudioBridge.includesMicrophone || !obsClient.isConnected)
+                    .opacity(obsSystemAudioBridge.includesMicrophone && obsClient.isConnected ? 1 : 0.42)
+                    Text("Use Mono to send the microphone to both left and right in OBS.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 14) {
+                        Text("Microphone volume")
+                            .font(.system(size: 12, weight: .medium))
+                        Slider(value: Binding(
+                            get: { Double(model.obsMicrophoneVolumePercent) },
+                            set: { model.setOBSMicrophoneVolumePercent(Int($0.rounded())) }
+                        ), in: 0...200, step: 1)
+                        Text("\(model.obsMicrophoneVolumePercent)%")
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 48, alignment: .trailing)
+                        Button("Reset") { model.setOBSMicrophoneVolumePercent(100) }
+                            .buttonStyle(.bordered)
+                    }
+                    .disabled(!obsSystemAudioBridge.includesMicrophone || !obsClient.isConnected)
+                    .opacity(obsSystemAudioBridge.includesMicrophone && obsClient.isConnected ? 1 : 0.42)
+                    obsAudioLevelMeter(obsClient.microphoneIsMuted == true ? -60 : obsClient.microphoneLevelDB, connected: obsClient.isConnected && obsSystemAudioBridge.isActive && obsSystemAudioBridge.includesMicrophone)
+                    Text(obsClient.isConnected
+                         ? "The microphone is a separate OBS source. macOS may request microphone access."
+                         : "In direct mode, add your microphone as another Audio Input Capture in OBS. To fix sound in one ear, use OBS Audio Mixer → Advanced Audio Properties → Downmix to Mono. Its volume is adjusted in OBS.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
-                .disabled(!obsSystemAudioBridge.includesMicrophone || !obsClient.isConnected)
-                .opacity(obsSystemAudioBridge.includesMicrophone && obsClient.isConnected ? 1 : 0.42)
-                obsAudioLevelMeter(obsClient.microphoneIsMuted == true ? -60 : obsClient.microphoneLevelDB, connected: obsClient.isConnected && obsSystemAudioBridge.isActive && obsSystemAudioBridge.includesMicrophone)
-                Text(obsClient.isConnected
-                     ? "The microphone is a separate OBS source. macOS may request microphone access."
-                     : "In direct mode, add your microphone as another Audio Input Capture in OBS. To fix sound in one ear, use OBS Audio Mixer → Advanced Audio Properties → Downmix to Mono. Its volume is adjusted in OBS.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                .disabled(!model.outputsSystemAudioToOBS)
+                .opacity(model.outputsSystemAudioToOBS ? 1 : 0.55)
+
+                Divider()
+                Text("Local monitoring").font(.system(size: 13, weight: .semibold))
+                MicrophoneMonitorControls(model: model, monitor: model.microphoneMonitor, configuration: configuration)
             }
-            .disabled(!model.outputsSystemAudioToOBS)
-            .opacity(model.outputsSystemAudioToOBS ? 1 : 0.42)
         }
     }
 
@@ -2388,6 +2464,7 @@ struct DashboardView: View {
         return GeometryReader { geometry in
             ZStack {
                 Rectangle().fill(Color.labControlSurface)
+                CompositionGuides()
                 cameraPlacementTile(layout: $configuration.scene.webcam, sourceFrame: snapshot.camera,
                                     number: 1, id: nil, image: image, canvasSize: geometry.size, outputAspect: outputAspect)
                 ForEach(Array(layers.enumerated()), id: \.element.id) { index, layer in
@@ -3154,6 +3231,29 @@ struct DashboardView: View {
     }
 }
 
+private struct CompositionGuides: View {
+    var body: some View {
+        ThirdsGrid().stroke(Color.labSeparator, lineWidth: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private struct ThirdsGrid: Shape {
+        func path(in rect: CGRect) -> Path {
+            Path { path in
+                for fraction in [CGFloat(1) / 3, CGFloat(2) / 3] {
+                    let x = rect.minX + rect.width * fraction
+                    let y = rect.minY + rect.height * fraction
+                    path.move(to: CGPoint(x: x, y: rect.minY))
+                    path.addLine(to: CGPoint(x: x, y: rect.maxY))
+                    path.move(to: CGPoint(x: rect.minX, y: y))
+                    path.addLine(to: CGPoint(x: rect.maxX, y: y))
+                }
+            }
+        }
+    }
+}
+
 private struct WebOverlayLayoutEditor: View {
     @Binding var overlays: [WebOverlayConfiguration]
     @Binding var selectedID: UUID?
@@ -3166,15 +3266,7 @@ private struct WebOverlayLayoutEditor: View {
         GeometryReader { geometry in
             ZStack(alignment: .topLeading) {
                 Rectangle().fill(Color.labControlSurface)
-                Path { path in
-                    for fraction in [CGFloat(1) / 3, CGFloat(2) / 3] {
-                        path.move(to: CGPoint(x: geometry.size.width * fraction, y: 0))
-                        path.addLine(to: CGPoint(x: geometry.size.width * fraction, y: geometry.size.height))
-                        path.move(to: CGPoint(x: 0, y: geometry.size.height * fraction))
-                        path.addLine(to: CGPoint(x: geometry.size.width, y: geometry.size.height * fraction))
-                    }
-                }
-                .stroke(Color.labSeparator, lineWidth: 1)
+                CompositionGuides()
                 if overlays.isEmpty {
                     Text("Add a chat, donation or other web source to place it here")
                         .font(.system(size: 12)).foregroundStyle(.secondary)

@@ -115,17 +115,10 @@ struct ScreenDeckView: View {
                 .scrollIndicators(.never)
             }
 
-            Toggle(isOn: $alwaysOnTop) {
-                Image(systemName: alwaysOnTop ? "pin.fill" : "pin")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .toggleStyle(.button)
-            .controlSize(.mini)
-            .help("Always on top")
-            .accessibilityLabel("Always on top")
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.horizontal, 5)
-            .padding(.bottom, 3)
+            WindowPinToggle(isPinned: $alwaysOnTop)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, 5)
+                .padding(.bottom, 3)
         }
         .padding(.top, 23)
         .frame(minWidth: 68, minHeight: 83)
