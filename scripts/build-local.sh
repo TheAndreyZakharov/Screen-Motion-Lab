@@ -6,11 +6,16 @@ DERIVED_DATA_PATH="$PROJECT_ROOT/build/DerivedData"
 LOCAL_OUTPUT_PATH="$PROJECT_ROOT/build/Local"
 LOCAL_APP_PATH="$LOCAL_OUTPUT_PATH/Screen Motion Lab.app"
 DEBUG_APP_PATH="$DERIVED_DATA_PATH/Build/Products/Debug/ScreenMotionLab.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister"
+LOCAL_BUNDLE_ID=com.screenmotionlab.app
 
 # Never overwrite a bundle while macOS is still running it. Reopening that path
 # would reactivate the old process, whose capture permissions belong to the old
 # code signature, instead of starting the newly built app.
 /usr/bin/swift "$PROJECT_ROOT/scripts/stop-running-local-app.swift" "$LOCAL_APP_PATH" "$DEBUG_APP_PATH"
+if [[ -d "$DEBUG_APP_PATH" ]]; then
+    "$LSREGISTER" -u "$DEBUG_APP_PATH"
+fi
 
 xcodebuild \
   -project "$PROJECT_ROOT/ThirdParty/Syphon-Framework-main/Syphon.xcodeproj" \
@@ -28,6 +33,7 @@ xcodebuild \
   -arch arm64 \
   -derivedDataPath "$DERIVED_DATA_PATH" \
   CODE_SIGNING_ALLOWED=NO \
+  SML_APP_BUNDLE_IDENTIFIER="$LOCAL_BUNDLE_ID.local-build-staging" \
   INFOPLIST_KEY_SMLLocalPersonalBuild=YES \
   build
 
@@ -44,7 +50,10 @@ if [[ -d "$EXTENSION_PRODUCT_PATH" && ! -d "$EXTENSION_PATH" ]]; then
     ditto "$EXTENSION_PRODUCT_PATH" "$EXTENSION_PATH"
 fi
 
-INFO_PLIST="$APP_PATH/Contents/Info.plist"
+mkdir -p "$LOCAL_OUTPUT_PATH"
+rm -rf "$LOCAL_APP_PATH"
+ditto "$APP_PATH" "$LOCAL_APP_PATH"
+INFO_PLIST="$LOCAL_APP_PATH/Contents/Info.plist"
 set_plist_value() {
     local key="$1"
     local type="$2"
@@ -56,6 +65,7 @@ set_plist_value() {
     fi
 }
 
+set_plist_value CFBundleIdentifier string "$LOCAL_BUNDLE_ID"
 set_plist_value SMLLocalPersonalBuild bool true
 set_plist_value NSScreenCaptureUsageDescription string "Screen Motion Lab captures only the screen or window you select to create a live video output."
 set_plist_value NSAudioCaptureUsageDescription string "Screen Motion Lab captures system playback only when you enable system audio for OBS."
@@ -63,17 +73,16 @@ set_plist_value NSCameraUsageDescription string "Screen Motion Lab uses the came
 
 echo "Built with a local ad-hoc signature. No certificate, Developer ID, Apple Developer Team, notarization, or public-release credentials are used."
 echo "Core Media I/O activation may be restricted by macOS signing requirements; use the OBS virtual-camera route for this local build."
-mkdir -p "$LOCAL_OUTPUT_PATH"
-rm -rf "$LOCAL_APP_PATH"
-ditto "$APP_PATH" "$LOCAL_APP_PATH"
 LOCAL_EXTENSION_PATH="$LOCAL_APP_PATH/Contents/Library/SystemExtensions/ScreenMotionLabCamera.systemextension"
 if [[ -d "$LOCAL_EXTENSION_PATH" ]]; then
     codesign --force --sign - "$LOCAL_EXTENSION_PATH"
 fi
 codesign --force --deep --sign - "$LOCAL_APP_PATH"
 codesign --verify --deep --strict "$LOCAL_APP_PATH"
-"/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister" \
-  -f -R "$LOCAL_APP_PATH"
+# Xcode may register its intermediate output. Only the packaged app uses the
+# normal bundle identifier and can be reopened by System Settings for it.
+"$LSREGISTER" -u "$DEBUG_APP_PATH"
+"$LSREGISTER" -f -R "$LOCAL_APP_PATH"
 ARCHIVE_NAME="ScreenMotionLab-macOS-arm64.zip"
 ARCHIVE_PATH="$LOCAL_OUTPUT_PATH/$ARCHIVE_NAME"
 CHECKSUM_PATH="$ARCHIVE_PATH.sha256"

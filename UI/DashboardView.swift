@@ -2739,26 +2739,22 @@ struct DashboardView: View {
                 HStack(spacing: 10) {
                     Image(systemName: model.screenCapturePermissionGranted ? "checkmark.circle.fill" : "info.circle")
                         .foregroundStyle(model.screenCapturePermissionGranted ? Color.labGreen : Color.labBlue)
-                    Text(model.screenCapturePermissionGranted
-                         ? "Capture access is available."
-                         : "Choose a source with the macOS picker to begin capture.")
+                    Text(model.fullScreenRecordingPermissionGranted ? "Full Screen Recording access is available."
+                         : model.screenCapturePermissionGranted ? "Access to the selected source is available."
+                         : "Choose a source or grant full Screen Recording access.")
                         .font(.system(size: 12))
                     Spacer()
                     if model.fullScreenRecordingPermissionGranted {
-                        Button("Recheck") { model.refreshScreenCapturePermission() }
+                        Button("Recheck") { model.recheckPrivacyPermissions() }
                             .buttonStyle(.bordered)
                     } else if model.screenCapturePermissionRestartNeeded {
-                        Button("Open Settings") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
+                        Button("Open Settings") { model.openScreenRecordingSettings() }
                         .buttonStyle(.bordered)
                     } else {
                         Button("Grant full access…") { model.requestScreenCapturePermission() }
                             .buttonStyle(.bordered)
                     }
-                    if !model.fullScreenRecordingPermissionGranted {
+                    if model.screenCapturePermissionRestartNeeded {
                         Button("Restart app") { model.restartApplicationToApplyPermission() }
                             .buttonStyle(.borderedProminent)
                     }
@@ -2768,8 +2764,8 @@ struct DashboardView: View {
                 }
                 if !model.fullScreenRecordingPermissionGranted {
                     Text(model.screenCapturePermissionRestartNeeded
-                         ? "After changing Screen & System Audio Recording in macOS Settings, restart this app once to apply the new access. Closing its window leaves the process running in the menu bar."
-                         : "Full access is optional for a single source chosen in the system picker. It can be needed for all-monitor capture and automatic source restoration.")
+                         ? "Access is checked again when you return from System Settings. If macOS requests a restart, use Quit & Reopen or Restart app."
+                         : "Full access lets the app list windows and displays for multi-monitor capture and automatic source restoration.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }

@@ -368,6 +368,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var screenCapturePermissionRestartNeeded = false
     private var captureAccessConfirmedThisLaunch = false
     private var didRequestFullScreenRecordingPermissionThisLaunch = false
+    private var screenPermissionRecheckTask: Task<Void, Never>?
+    private var screenPermissionRecheckDeadline: TimeInterval = 0
+    private var startupCaptureWaitingForPermission = false
+    private var lastCameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+    private static let capturePermissionMessage = "Screen Recording permission is not available yet. Check Screen & System Audio Recording in System Settings."
     @Published private(set) var clickMonitoringActive = false
     @Published private(set) var diagnosticEntries: [DiagnosticEntry] = []
     @Published var automaticallyStartCapture = (UserDefaults.standard.object(forKey: "screenMotionLab.automaticallyStartCapture") as? Bool) ?? true {
@@ -550,6 +555,7 @@ final class AppModel: ObservableObject {
     }
 
     private func performShutdown() async {
+        screenPermissionRecheckTask?.cancel()
         liveOverlaySources.stop()
         captureSourceGeneration &+= 1
         windowCatalogRequestGeneration &+= 1
@@ -1394,6 +1400,7 @@ final class AppModel: ObservableObject {
 
     func startWebcamOnlyCapture() async {
         guard !isShuttingDown else { return }
+        startupCaptureWaitingForPermission = false
         let resumeSyphon = syphonShouldPublish
         if let selectedCaptureFilter { screenFilterBeforeWebcamOnly = selectedCaptureFilter }
         if isCapturing { await stopCapture() }
@@ -1424,8 +1431,9 @@ final class AppModel: ObservableObject {
         guard !isShuttingDown else { return }
         let previousFilter = screenFilterBeforeWebcamOnly
         if webcamOnlyCaptureActive { await stopCapture() }
-        guard CGPreflightScreenCaptureAccess() else {
-            errorMessage = "Allow Screen Recording in macOS System Settings to capture a display."
+        recheckPrivacyPermissions()
+        guard fullScreenRecordingPermissionGranted else {
+            errorMessage = Self.capturePermissionMessage
             return
         }
         do {
@@ -1446,6 +1454,7 @@ final class AppModel: ObservableObject {
 
     func chooseSource() {
         guard !isShuttingDown else { return }
+        startupCaptureWaitingForPermission = false
         if webcamOnlyCaptureActive {
             webcamOnlyCaptureActive = false
             configurationStore.scene.webcamOnly = false
@@ -1486,6 +1495,9 @@ final class AppModel: ObservableObject {
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self, self.status == .choosingSource else { return }
+            self.refreshScreenCapturePermission()
+            // Do not trigger the system permission prompt from the timer while the picker is open.
+            guard self.fullScreenRecordingPermissionGranted else { return }
             if #available(macOS 27.0, *) {
                 guard !picker.isActive else { return }
             } else {
@@ -1525,6 +1537,12 @@ final class AppModel: ObservableObject {
 
     private func presentManualSourcePicker() {
         guard !isShuttingDown, !isLoadingManualSources else { return }
+        refreshScreenCapturePermission()
+        guard fullScreenRecordingPermissionGranted else {
+            status = choosingSourceWhileCapturing ? .live : .failed
+            errorMessage = Self.capturePermissionMessage
+            return
+        }
         isLoadingManualSources = true
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1583,11 +1601,13 @@ final class AppModel: ObservableObject {
                 manualSourceFilters = filters
                 manualSourceBundleIdentifiers = bundleIdentifiers
                 manualSourcePickerPresented = true
-                errorMessage = sources.isEmpty ? "No available displays or windows. Grant Screen Recording access in System Settings, then refresh sources." : nil
+                errorMessage = sources.isEmpty ? "No displays or windows are available. Refresh sources after opening a window or connecting a display." : nil
                 recordDiagnostic("Built-in source picker ready", details: "\(content.displays.count) displays and \(windows.count) windows.")
             } catch {
                 status = choosingSourceWhileCapturing ? .live : .failed
-                errorMessage = "Could not list capture sources: \(error.localizedDescription)"
+                if !reportScreenPermissionError(error) {
+                    errorMessage = "Could not list capture sources: \(error.localizedDescription)"
+                }
                 recordDiagnostic("Built-in source picker failed", details: error.localizedDescription)
             }
         }
@@ -1595,7 +1615,9 @@ final class AppModel: ObservableObject {
 
     func startCaptureFromMenu() {
         guard !isShuttingDown, !isCapturing, !restoringCaptureFromMenu else { return }
-        if !CGPreflightScreenCaptureAccess() {
+        startupCaptureWaitingForPermission = false
+        refreshScreenCapturePermission()
+        if !fullScreenRecordingPermissionGranted {
             chooseSource()
             return
         }
@@ -1657,22 +1679,30 @@ final class AppModel: ObservableObject {
         if outputsSystemAudioToOBS {
             Task { await configureSystemAudioForOBS() }
         }
-        guard automaticallyStartCapture else { return }
-        if !CGPreflightScreenCaptureAccess() {
-            // The prior grant may belong to an older ad-hoc build. Never reopen
-            // the system permission flow automatically on every app activation.
-            recordDiagnostic("Automatic capture awaits source selection", details: "Full Screen Recording access is unavailable for this build.")
-            return
-        }
+        startupCaptureWaitingForPermission = automaticallyStartCapture
+        recheckPrivacyPermissions()
+        await restoreStartupCaptureIfReady()
+    }
+
+    private func restoreStartupCaptureIfReady() async {
+        guard startupCaptureWaitingForPermission, automaticallyStartCapture, fullScreenRecordingPermissionGranted,
+              !isShuttingDown, !isCapturing, !isSystemSleeping, !restoringCaptureFromMenu,
+              !manualSourcePickerPresented, status == .idle || status == .failed else { return }
+        startupCaptureWaitingForPermission = false
+        restoringCaptureFromMenu = true
+        defer { restoringCaptureFromMenu = false }
+        let generation = captureSourceGeneration
         do {
-            guard let filter = try await restoredLaunchFilter() else {
-                chooseSource()
-                return
-            }
+            let restored = try await restoredLaunchFilter()
+            guard !isShuttingDown, !Task.isCancelled, captureSourceGeneration == generation,
+                  status == .idle || status == .failed else { return }
+            guard let filter = restored else { chooseSource(); return }
             await received(filter: filter)
         } catch {
+            guard !isShuttingDown, !Task.isCancelled, captureSourceGeneration == generation,
+                  status == .idle || status == .failed else { return }
             errorMessage = "Could not restore the previous capture source: \(error.localizedDescription)"
-            chooseSource()
+            _ = reportScreenPermissionError(error)
         }
     }
 
@@ -2001,8 +2031,8 @@ final class AppModel: ObservableObject {
             }
         } catch {
             guard !Task.isCancelled, sourceGeneration == captureSourceGeneration else { return }
-            errorMessage = error.localizedDescription
             status = .failed
+            if !reportScreenPermissionError(error) { errorMessage = error.localizedDescription }
             recordDiagnostic("Capture start failed", details: error.localizedDescription)
             if !isRecoveryAttempt {
                 let nsError = error as NSError
@@ -2825,9 +2855,11 @@ final class AppModel: ObservableObject {
             windowRefreshTask = nil
             cameraTrackingTask?.cancel()
             cameraTrackingTask = nil
-            errorMessage = message
-            refreshScreenCapturePermission()
             status = isSystemSleeping ? .sleeping : .failed
+            if !reportScreenPermissionError(NSError(domain: domain, code: code)) {
+                errorMessage = message
+                refreshScreenCapturePermission()
+            }
             if !isSystemSleeping, wakeRecoveryTask == nil, captureRecoveryTask == nil, let filter = selectedCaptureFilter {
                 scheduleCaptureRecovery(for: filter, domain: domain, code: code, message: message)
             }
@@ -3319,15 +3351,83 @@ final class AppModel: ObservableObject {
     }
 
     func refreshScreenCapturePermission() {
-        fullScreenRecordingPermissionGranted = CGPreflightScreenCaptureAccess()
-        screenCapturePermissionGranted = fullScreenRecordingPermissionGranted
-            || captureAccessConfirmedThisLaunch
-        if fullScreenRecordingPermissionGranted {
-            screenCapturePermissionRestartNeeded = false
-            if errorMessage?.contains("Screen Recording permission") == true
-                || errorMessage?.contains("Screen recording access changed") == true {
-                errorMessage = nil
+        let allowed = CGPreflightScreenCaptureAccess()
+        let newlyAllowed = allowed && !fullScreenRecordingPermissionGranted
+        if fullScreenRecordingPermissionGranted != allowed { fullScreenRecordingPermissionGranted = allowed }
+        let canCapture = allowed || captureAccessConfirmedThisLaunch
+        if screenCapturePermissionGranted != canCapture { screenCapturePermissionGranted = canCapture }
+        guard allowed else { return }
+        if screenCapturePermissionRestartNeeded { screenCapturePermissionRestartNeeded = false }
+        if errorMessage == Self.capturePermissionMessage {
+            errorMessage = nil
+            if status == .failed && !isEmergencyPrivacyShieldActive { status = .idle }
+        }
+        guard newlyAllowed, didHandleApplicationStartup, !isShuttingDown else { return }
+        Task { @MainActor [weak self] in
+            guard let self, !self.isShuttingDown, self.fullScreenRecordingPermissionGranted else { return }
+            self.configureLiveOverlays(self.configurationStore.scene, retryWindows: true)
+            if self.outputsSystemAudioToOBS && !self.obsSystemAudioBridge.isActive {
+                Task { await self.configureSystemAudioForOBS() }
             }
+            await self.restoreStartupCaptureIfReady()
+        }
+    }
+
+    @discardableResult
+    private func reportScreenPermissionError(_ error: Error) -> Bool {
+        let failure = error as NSError
+        guard failure.domain == SCStreamErrorDomain, failure.code == SCStreamError.Code.userDeclined.rawValue else { return false }
+        refreshScreenCapturePermission()
+        guard !fullScreenRecordingPermissionGranted else { return false }
+        captureAccessConfirmedThisLaunch = false
+        if screenCapturePermissionGranted { screenCapturePermissionGranted = false }
+        errorMessage = Self.capturePermissionMessage
+        scheduleScreenPermissionRecheck(for: 4)
+        return true
+    }
+
+    func recheckPrivacyPermissions() {
+        guard !isShuttingDown else { return }
+        refreshScreenCapturePermission()
+        let inputAllowed = CGPreflightListenEventAccess()
+        if inputMonitoringPermissionGranted != inputAllowed {
+            if hasActiveStream { refreshClickPermissionState() }
+            else { inputMonitoringPermissionGranted = inputAllowed }
+        }
+        let cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+        if cameraAuthorization != lastCameraAuthorization {
+            lastCameraAuthorization = cameraAuthorization
+            liveOverlaySources.refreshDevices()
+        }
+        scheduleScreenPermissionRecheck(for: 4)
+    }
+
+    private func scheduleScreenPermissionRecheck(for duration: TimeInterval) {
+        guard !fullScreenRecordingPermissionGranted, !isShuttingDown else { return }
+        screenPermissionRecheckDeadline = max(screenPermissionRecheckDeadline, ProcessInfo.processInfo.systemUptime + duration)
+        guard screenPermissionRecheckTask == nil else { return }
+        screenPermissionRecheckTask = Task { @MainActor [weak self] in
+            defer { self?.screenPermissionRecheckTask = nil }
+            var delay = 0.25
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, !Task.isCancelled, !self.isShuttingDown else { return }
+                self.refreshScreenCapturePermission()
+                if self.fullScreenRecordingPermissionGranted
+                    || ProcessInfo.processInfo.systemUptime >= self.screenPermissionRecheckDeadline { return }
+                delay = min(delay * 2, 2)
+            }
+        }
+    }
+
+    func openScreenRecordingSettings() {
+        refreshScreenCapturePermission()
+        if !fullScreenRecordingPermissionGranted {
+            screenCapturePermissionRestartNeeded = true
+            scheduleScreenPermissionRecheck(for: 30)
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -3335,7 +3435,7 @@ final class AppModel: ObservableObject {
         refreshScreenCapturePermission()
         guard !fullScreenRecordingPermissionGranted else { return }
         guard !didRequestFullScreenRecordingPermissionThisLaunch else {
-            screenCapturePermissionRestartNeeded = true
+            openScreenRecordingSettings()
             return
         }
         didRequestFullScreenRecordingPermissionThisLaunch = true
@@ -3343,6 +3443,7 @@ final class AppModel: ObservableObject {
         refreshScreenCapturePermission()
         if !fullScreenRecordingPermissionGranted {
             screenCapturePermissionRestartNeeded = true
+            scheduleScreenPermissionRecheck(for: 30)
         }
     }
 
@@ -3376,8 +3477,8 @@ final class AppModel: ObservableObject {
     private func handleApplicationActivation() {
         guard !isShuttingDown else { return }
         loginItemStatus = SMAppService.mainApp.status
-        refreshScreenCapturePermission()
-        guard isCapturing, !screenCapturePermissionGranted, !permissionRevocationStopInProgress else { return }
+        recheckPrivacyPermissions()
+        guard hasActiveStream, !webcamOnlyCaptureActive, !screenCapturePermissionGranted, !permissionRevocationStopInProgress else { return }
         permissionRevocationStopInProgress = true
         recordDiagnostic("Screen Recording permission revoked; output hidden")
         setEmergencyPrivacyShield(true)
@@ -4642,6 +4743,7 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
+        screenPermissionRecheckTask?.cancel()
         performanceMonitoringTask?.cancel()
         windowRefreshTask?.cancel()
         cameraTrackingTask?.cancel()

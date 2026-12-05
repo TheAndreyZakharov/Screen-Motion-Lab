@@ -79,6 +79,7 @@ struct ScreenMotionLabApp: App {
 final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
     private var restartRequested = false
+    private var terminationReplyPending = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         guard let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -99,7 +100,18 @@ final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate 
         model?.screenCapturePermissionRestartNeeded == true && model?.hasActiveStream == false
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if terminationReplyPending {
+            // A reopen from System Settings can reach this process while outputs are still closing.
+            restartRequested = true
+            return false
+        }
+        model?.recheckPrivacyPermissions()
+        return true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationReplyPending { return .terminateLater }
         guard let model else { return .terminateNow }
         // System Settings can reopen the bundle as soon as termination starts.
         // When no recording or audio route needs asynchronous cleanup, exit now so
@@ -107,29 +119,26 @@ final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate 
         if !model.isRecording,
            !model.isVirtualCameraPublishing,
            !model.isOBSVirtualCameraPublishing,
+           !model.isOBSVirtualCameraStarting,
            !model.obsSystemAudioBridge.isActive {
             model.configurationStore.flushPendingSave()
-            if restartRequested {
-                do {
-                    try scheduleRelaunchAfterExit()
-                } catch {
-                    NSLog("Screen Motion Lab could not schedule a relaunch after permission changes: %@", error.localizedDescription)
-                }
-            }
             return .terminateNow
         }
+        terminationReplyPending = true
         Task { @MainActor in
             await model.shutdown()
-            if restartRequested {
-                do {
-                    try scheduleRelaunchAfterExit()
-                } catch {
-                    NSLog("Screen Motion Lab could not schedule a relaunch after permission changes: %@", error.localizedDescription)
-                }
-            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard restartRequested else { return }
+        do {
+            try scheduleRelaunchAfterExit()
+        } catch {
+            NSLog("Screen Motion Lab could not schedule a relaunch after permission changes: %@", error.localizedDescription)
+        }
     }
 
     private func scheduleRelaunchAfterExit() throws {
@@ -137,12 +146,18 @@ final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate 
         relauncher.executableURL = URL(fileURLWithPath: "/bin/sh")
         relauncher.arguments = [
             "-c",
-            "attempt=0; while /bin/kill -0 \"$SML_EXIT_PID\" 2>/dev/null && [ \"$attempt\" -lt 150 ]; do /bin/sleep 0.2; attempt=$((attempt + 1)); done; /bin/sleep 0.5; exec /usr/bin/open \"$SML_APP_BUNDLE\""
+            """
+            attempt=0
+            while /bin/kill -0 "$1" 2>/dev/null; do
+                [ "$attempt" -lt 150 ] || exit 1
+                /bin/sleep 0.2
+                attempt=$((attempt + 1))
+            done
+            /bin/sleep 0.5
+            exec /usr/bin/open -a "$2"
+            """,
+            "sml-relaunch", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundleURL.path
         ]
-        var environment = ProcessInfo.processInfo.environment
-        environment["SML_EXIT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
-        environment["SML_APP_BUNDLE"] = Bundle.main.bundleURL.path
-        relauncher.environment = environment
         try relauncher.run()
     }
 }
@@ -187,12 +202,10 @@ private struct FirstRunWizard: View {
                     description: "The macOS picker grants access to a selected source. Full Screen Recording access can enable all-monitor capture and automatic restoration. Input Monitoring is optional for cursor effects.",
                     symbol: "hand.raised.square.on.square"
                 ) {
-                    permissionRow("Screen Recording", available: model.screenCapturePermissionGranted)
+                    permissionRow("Screen Recording", available: model.fullScreenRecordingPermissionGranted)
                     permissionRow("Input Monitoring (optional)", available: model.inputMonitoringPermissionGranted)
                     Button("Open Privacy & Security Settings") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                            NSWorkspace.shared.open(url)
-                        }
+                        model.openScreenRecordingSettings()
                     }
                     .buttonStyle(.bordered)
                     .padding(.top, 4)
