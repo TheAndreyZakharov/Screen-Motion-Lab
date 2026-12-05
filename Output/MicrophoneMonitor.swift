@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CoreAudio
 
@@ -44,7 +45,6 @@ final class MicrophoneMonitor: ObservableObject {
         guard isRunning, let listener else { return }
 
         if usesMono {
-            // A new renderer follows the system route until an explicit output is assigned to it.
             stop()
             await start(deviceUID: deviceUID)
         } else {
@@ -172,6 +172,7 @@ private final class ListeningSession: @unchecked Sendable {
             capture.setSampleBufferDelegate(monoPreview, queue: monoPreview.queue)
             monoCaptureOutput = capture
             output = capture
+            try monoPreview.start(outputUID: outputUID)
         } else if let stereoPreview {
             output = stereoPreview
         } else {
@@ -197,7 +198,6 @@ private final class ListeningSession: @unchecked Sendable {
             stereoPreview.outputDeviceUniqueID = uid
             stereoPreview.volume = volume
         }
-        monoPreview?.setOutput(uid, volume: volume)
     }
 
     func setVolume(_ level: Float) {
@@ -212,7 +212,7 @@ private final class ListeningSession: @unchecked Sendable {
         session.stopRunning()
     }
 
-    private enum MonitorError: LocalizedError {
+    enum MonitorError: LocalizedError {
         case microphoneUnavailable
         case outputUnavailable
 
@@ -226,123 +226,222 @@ private final class ListeningSession: @unchecked Sendable {
 }
 
 private final class MonoMonitorOutput: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    static let sampleRate: Double = 48_000
     let queue = DispatchQueue(label: "com.screenmotionlab.microphone-monitor.mono", qos: .userInitiated)
     var onFailure: ((String) -> Void)?
-    private let renderer = AVSampleBufferAudioRenderer()
-    private let synchronizer = AVSampleBufferRenderSynchronizer()
-    private var converter = MonitorMonoConverter()
-    private var isPlaying = false
+
+    private let engine = AVAudioEngine()
+    private let samples = MonitorAudioRing()
+    private var converter = MonitorPCMConverter(sampleRate: MonoMonitorOutput.sampleRate)
+    private var channelSelector = MonitorChannelSelector()
     private var acceptsSamples = true
-    private let latency = CMTime(value: 45, timescale: 1_000)
 
-    override init() {
-        super.init()
-        synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
-        synchronizer.addRenderer(renderer)
-    }
-
-    func setOutput(_ uid: String?, volume: Float) {
-        queue.async { [self] in
-            renderer.volume = 0
-            resetPlayback()
-            if let uid { renderer.audioOutputDeviceUniqueID = uid }
-            renderer.volume = volume
+    func start(outputUID: String?) throws {
+        // AVCaptureSession owns the microphone. This engine opens only the listening device.
+        let output = engine.outputNode
+        if let outputUID {
+            guard let device = AudioOutputDescriptor.deviceID(for: outputUID) else {
+                throw ListeningSession.MonitorError.outputUnavailable
+            }
+            try output.auAudioUnit.setDeviceID(device)
         }
+        let outputFormat = output.outputFormat(forBus: 0)
+        guard outputFormat.sampleRate > 0, outputFormat.channelCount > 0,
+              let format = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 2) else {
+            throw ListeningSession.MonitorError.outputUnavailable
+        }
+
+        let source = AVAudioSourceNode(format: format) { [samples] silence, _, frames, buffers in
+            silence.pointee = ObjCBool(!samples.render(frameCount: Int(frames), output: buffers))
+            return noErr
+        }
+        engine.attach(source)
+        engine.mainMixerNode.outputVolume = 0
+        engine.connect(source, to: engine.mainMixerNode, format: format)
+        try engine.start()
     }
 
     func setVolume(_ level: Float) {
-        queue.async { [self] in renderer.volume = level }
+        engine.mainMixerNode.outputVolume = level
     }
 
     func stop() {
-        queue.sync {
-            acceptsSamples = false
-            renderer.volume = 0
-            resetPlayback()
-        }
+        queue.sync { acceptsSamples = false }
+        engine.stop()
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard acceptsSamples, CMSampleBufferDataIsReady(sampleBuffer),
-              CMSampleBufferGetNumSamples(sampleBuffer) > 0 else { return }
-        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard timestamp.isNumeric, timestamp >= .zero else { return }
-        if renderer.status == .failed {
-            acceptsSamples = false
-            onFailure?(renderer.error?.localizedDescription ?? "Could not play mono monitoring on this output.")
-            return
-        }
-        if isPlaying && CMTimeSubtract(synchronizer.currentTime(), timestamp).seconds > 0.2 {
-            resetPlayback()
-        }
-        guard renderer.isReadyForMoreMediaData else { return }
-        guard let mono = converter.convert(sampleBuffer) else {
-            acceptsSamples = false
-            onFailure?("Could not convert audio from the selected microphone to mono.")
-            return
-        }
-        renderer.enqueue(mono)
-        if !isPlaying {
-            let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
-            synchronizer.setRate(1, time: timestamp, atHostTime: hostTime + latency)
-            isPlaying = true
-        }
+        receive(sampleBuffer)
     }
 
-    private func resetPlayback() {
-        synchronizer.rate = 0
-        renderer.flush()
-        isPlaying = false
+    func receive(_ sample: CMSampleBuffer) {
+        guard acceptsSamples, CMSampleBufferDataIsReady(sample),
+              CMSampleBufferGetNumSamples(sample) > 0 else { return }
+        guard let pcm = converter.convert(sample), let channels = pcm.floatChannelData else {
+            acceptsSamples = false
+            onFailure?("Could not read audio from the selected microphone in mono mode.")
+            return
+        }
+        guard pcm.frameLength > 0 else { return }
+        let channel = channelSelector.select(in: pcm, channels: channels)
+        samples.append(channels[channel], frameCount: Int(pcm.frameLength))
     }
 }
 
-struct MonitorMonoConverter {
+struct MonitorPCMConverter {
+    let sampleRate: Double
     private var inputBuffer: AVAudioPCMBuffer?
-    private var monoBuffer: AVAudioPCMBuffer?
+    private var floatBuffer: AVAudioPCMBuffer?
     private var converter: AVAudioConverter?
 
-    mutating func convert(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
-        guard let description = CMSampleBufferGetFormatDescription(sample),
+    init(sampleRate: Double) { self.sampleRate = sampleRate }
+
+    mutating func convert(_ sample: CMSampleBuffer) -> AVAudioPCMBuffer? {
+        let frames = CMSampleBufferGetNumSamples(sample)
+        guard frames > 0, let count = AVAudioFrameCount(exactly: frames), let copyCount = Int32(exactly: frames),
+              let description = CMSampleBufferGetFormatDescription(sample),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
               asbd.pointee.mFormatID == kAudioFormatLinearPCM else { return nil }
-        if asbd.pointee.mChannelsPerFrame == 1 { return sample }
-
-        let frames = CMSampleBufferGetNumSamples(sample)
-        guard frames > 0, let count = AVAudioFrameCount(exactly: frames),
-              let copyCount = Int32(exactly: frames) else { return nil }
         let format = AVAudioFormat(cmAudioFormatDescription: description)
-        if inputBuffer?.format != format || (inputBuffer?.frameCapacity ?? 0) < count {
-            guard let monoFormat = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 1),
-                  let converter = AVAudioConverter(from: format, to: monoFormat),
-                  let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count),
-                  let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: count) else { return nil }
-            converter.downmix = true
-            self.converter = converter
-            inputBuffer = input
-            monoBuffer = mono
+        guard format.sampleRate.isFinite, format.sampleRate > 0, format.channelCount > 0 else { return nil }
+        let needsConversion = format.sampleRate != sampleRate || format.commonFormat != .pcmFormatFloat32
+            || format.isInterleaved
+        if inputBuffer?.format != format {
+            inputBuffer = nil
+            floatBuffer = nil
+            converter = nil
+            if needsConversion {
+                guard let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: format.channelCount),
+                      let converter = AVAudioConverter(from: format, to: target) else { return nil }
+                converter.primeMethod = .none
+                self.converter = converter
+            }
         }
-        guard let inputBuffer, let monoBuffer, let converter else { return nil }
+        if (inputBuffer?.frameCapacity ?? 0) < count {
+            inputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count)
+        }
+        guard let inputBuffer else { return nil }
         inputBuffer.frameLength = count
-        monoBuffer.frameLength = 0
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: copyCount,
-                                                          into: inputBuffer.mutableAudioBufferList) == noErr,
-              (try? converter.convert(to: monoBuffer, from: inputBuffer)) != nil,
-              monoBuffer.frameLength > 0 else { return nil }
+                                                          into: inputBuffer.mutableAudioBufferList) == noErr else { return nil }
+        if !needsConversion { return inputBuffer }
+        guard let converter, let outputCount = AVAudioFrameCount(exactly: ceil(Double(count) * sampleRate / format.sampleRate) + 32) else {
+            return nil
+        }
+        if (floatBuffer?.frameCapacity ?? 0) < outputCount {
+            floatBuffer = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: outputCount)
+        }
+        guard let floatBuffer else { return nil }
+        floatBuffer.frameLength = 0
+        var suppliedInput = false
+        let status = converter.convert(to: floatBuffer, error: nil) { _, inputStatus in
+            if suppliedInput {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            suppliedInput = true
+            inputStatus.pointee = .haveData
+            return inputBuffer
+        }
+        return status == .error ? nil : floatBuffer
+    }
+}
 
-        var timing = CMSampleTimingInfo()
-        guard CMSampleBufferGetSampleTimingInfo(sample, at: 0, timingInfoOut: &timing) == noErr else { return nil }
-        var result: CMSampleBuffer?
-        guard CMSampleBufferCreate(
-            allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false,
-            makeDataReadyCallback: nil, refcon: nil, formatDescription: monoBuffer.format.formatDescription,
-            sampleCount: Int(monoBuffer.frameLength), sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-            sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &result
-        ) == noErr, let result,
-        CMSampleBufferSetDataBufferFromAudioBufferList(
-            result, blockBufferAllocator: kCFAllocatorDefault, blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: 0, bufferList: monoBuffer.audioBufferList
-        ) == noErr, CMSampleBufferSetDataReady(result) == noErr else { return nil }
-        return result
+struct MonitorChannelSelector {
+    private var selected = 0
+
+    mutating func select(in buffer: AVAudioPCMBuffer, channels: UnsafePointer<UnsafeMutablePointer<Float>>) -> Int {
+        let count = Int(buffer.format.channelCount)
+        guard count > 1 else {
+            selected = 0
+            return 0
+        }
+        selected = min(selected, count - 1)
+        var selectedPower: Float = 0
+        vDSP_svesq(channels[selected], 1, &selectedPower, vDSP_Length(buffer.frameLength))
+        var loudest = selected
+        var loudestPower = selectedPower
+        for channel in 0..<count where channel != selected {
+            var power: Float = 0
+            vDSP_svesq(channels[channel], 1, &power, vDSP_Length(buffer.frameLength))
+            if power > loudestPower {
+                loudest = channel
+                loudestPower = power
+            }
+        }
+        // Keep the current channel unless the other side is clearly stronger.
+        if loudestPower > selectedPower * 4 { selected = loudest }
+        return selected
+    }
+}
+
+final class MonitorAudioRing: @unchecked Sendable {
+    private let lock = NSLock()
+    private let storage: UnsafeMutableBufferPointer<Float>
+    private var head = 0
+    private var tail = 0
+    private var buffered = 0
+    private var isPrimed = false
+
+    init() {
+        storage = .allocate(capacity: 5_760)
+        storage.initialize(repeating: 0)
+    }
+
+    deinit {
+        storage.deinitialize()
+        storage.deallocate()
+    }
+
+    func append(_ input: UnsafePointer<Float>, frameCount: Int) {
+        guard let destination = storage.baseAddress, frameCount > 0 else { return }
+        lock.withLock {
+            let count = min(frameCount, storage.count)
+            let source = input.advanced(by: frameCount - count)
+            let excess = max(0, buffered + count - storage.count)
+            head = (head + excess) % storage.count
+            buffered -= excess
+            let first = min(count, storage.count - tail)
+            destination.advanced(by: tail).update(from: source, count: first)
+            destination.update(from: source.advanced(by: first), count: count - first)
+            tail = (tail + count) % storage.count
+            buffered += count
+        }
+    }
+
+    func render(frameCount: Int, output: UnsafeMutablePointer<AudioBufferList>) -> Bool {
+        let channels = UnsafeMutableAudioBufferListPointer(output)
+        if read(frameCount: frameCount, into: channels) { return true }
+        for buffer in channels {
+            if let data = buffer.mData { _ = memset(data, 0, Int(buffer.mDataByteSize)) }
+        }
+        return false
+    }
+
+    private func read(frameCount: Int, into channels: UnsafeMutableAudioBufferListPointer) -> Bool {
+        guard frameCount > 0, frameCount <= storage.count, channels.count == 2,
+              let source = storage.baseAddress,
+              frameCount <= Int(channels[0].mDataByteSize) / MemoryLayout<Float>.stride,
+              frameCount <= Int(channels[1].mDataByteSize) / MemoryLayout<Float>.stride,
+              let left = channels[0].mData?.assumingMemoryBound(to: Float.self),
+              let right = channels[1].mData?.assumingMemoryBound(to: Float.self),
+              lock.try() else { return false }
+        defer { lock.unlock() }
+
+        // The capture and output devices have separate clocks. Refill briefly after an underrun.
+        let required = isPrimed ? frameCount : min(storage.count, max(frameCount, 960))
+        guard buffered >= required else {
+            isPrimed = false
+            return false
+        }
+        isPrimed = true
+        let first = min(frameCount, storage.count - head)
+        left.update(from: source.advanced(by: head), count: first)
+        left.advanced(by: first).update(from: source, count: frameCount - first)
+        right.update(from: left, count: frameCount)
+        head = (head + frameCount) % storage.count
+        buffered -= frameCount
+        return true
     }
 }
 
@@ -382,6 +481,23 @@ struct AudioOutputDescriptor: Identifiable, Equatable {
             let comparison = $0.name.localizedCaseInsensitiveCompare($1.name)
             return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
         }
+    }
+
+    static func deviceID(for uid: String) -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let identifier = uid as CFString
+        var qualifier = Unmanaged.passUnretained(identifier).toOpaque()
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout.size(ofValue: device))
+        let result = withExtendedLifetime(identifier) {
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout.size(ofValue: qualifier)), &qualifier, &size, &device)
+        }
+        return result == noErr && device != kAudioObjectUnknown ? device : nil
     }
 
     private static func stringProperty(_ selector: AudioObjectPropertySelector, of device: AudioDeviceID) -> String? {
