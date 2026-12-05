@@ -10,6 +10,7 @@ final class LiveOverlaySources {
         let camera: CVPixelBuffer?
         let cameraFrames: [CameraOverlaySource: CVPixelBuffer]
         let webImages: [UUID: CGImage]
+        let webErrors: [UUID: String]
     }
 
     private let lock = NSLock()
@@ -33,9 +34,14 @@ final class LiveOverlaySources {
     private var cameraPermissionPending = false
 
     private var webImages: [UUID: CGImage] = [:]
+    private var webErrors: [UUID: String] = [:]
     private var webViews: [UUID: WKWebView] = [:]
     private var webURLs: [UUID: URL] = [:]
-    private var pendingWebSnapshots: Set<UUID> = []
+    private var pendingWebSnapshots: [UUID: UUID] = [:]
+    private var readyWebViews: Set<UUID> = []
+    private var webRetryCount: [UUID: Int] = [:]
+    private var webRetries: [UUID: Task<Void, Never>] = [:]
+    private var failedWebSnapshots: [UUID: Int] = [:]
     private let webPolicy = OverlayWebPolicy()
     private var webHostWindow: NSWindow?
     private var snapshotTimer: Timer?
@@ -54,7 +60,7 @@ final class LiveOverlaySources {
 
     func snapshot() -> Snapshot {
         lock.withLock {
-            Snapshot(camera: primaryKey.flatMap { cameraFrames[$0] }, cameraFrames: cameraFrames, webImages: webImages)
+            Snapshot(camera: primaryKey.flatMap { cameraFrames[$0] }, cameraFrames: cameraFrames, webImages: webImages, webErrors: webErrors)
         }
     }
 
@@ -276,6 +282,7 @@ final class LiveOverlaySources {
     }
 
     private func configureWebViews(scene: SceneConfiguration) {
+        webPolicy.onState = { [weak self] view, state in self?.updateWebState(view, state: state) }
         let valid = scene.webOverlays.compactMap { overlay -> (WebOverlayConfiguration, URL)? in
             guard overlay.enabled, let url = overlay.sourceURL else { return nil }
             return (overlay, url)
@@ -333,21 +340,78 @@ final class LiveOverlaySources {
         view?.stopLoading()
         view?.removeFromSuperview()
         webURLs[id] = nil
-        pendingWebSnapshots.remove(id)
-        lock.withLock { webImages[id] = nil }
+        pendingWebSnapshots[id] = nil
+        readyWebViews.remove(id)
+        webRetries.removeValue(forKey: id)?.cancel()
+        webRetryCount[id] = nil
+        failedWebSnapshots[id] = nil
+        lock.withLock {
+            webImages[id] = nil
+            webErrors[id] = nil
+        }
+    }
+
+    private func updateWebState(_ view: WKWebView, state: OverlayWebPolicy.State) {
+        guard let id = webViews.first(where: { $0.value === view })?.key else { return }
+        switch state {
+        case .ready:
+            webRetryCount[id] = nil
+            webRetries.removeValue(forKey: id)?.cancel()
+            failedWebSnapshots[id] = nil
+            readyWebViews.insert(id)
+            lock.withLock { webErrors[id] = nil }
+        case .loading:
+            readyWebViews.remove(id)
+            pendingWebSnapshots[id] = nil
+            lock.withLock { webImages[id] = nil }
+            onContentChanged?()
+        case .failed(let message):
+            readyWebViews.remove(id)
+            pendingWebSnapshots[id] = nil
+            lock.withLock {
+                webImages[id] = nil
+                webErrors[id] = message
+            }
+            onContentChanged?()
+            guard webRetries[id] == nil, let url = webURLs[id] else { return }
+            let attempt = min((webRetryCount[id] ?? 0) + 1, 5)
+            webRetryCount[id] = attempt
+            webRetries[id] = Task { @MainActor [weak self, weak view] in
+                try? await Task.sleep(for: .seconds(1 << attempt))
+                guard !Task.isCancelled, let self, let view, self.webViews[id] === view else { return }
+                self.webRetries[id] = nil
+                view.load(URLRequest(url: url))
+            }
+        }
     }
 
     private func snapshotWebViews() {
-        for (id, view) in webViews {
-            guard pendingWebSnapshots.insert(id).inserted else { continue }
+        for (id, view) in webViews where readyWebViews.contains(id) && pendingWebSnapshots[id] == nil {
+            let token = UUID()
+            pendingWebSnapshots[id] = token
             view.takeSnapshot(with: nil) { [weak self, weak view] image, _ in
-                guard let self, let view, self.webViews[id] === view else { return }
-                self.pendingWebSnapshots.remove(id)
+                guard let self, let view, self.webViews[id] === view,
+                      self.pendingWebSnapshots[id] == token else { return }
+                self.pendingWebSnapshots[id] = nil
                 guard let image,
-                      let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-                self.lock.lock()
-                self.webImages[id] = cgImage
-                self.lock.unlock()
+                      let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                    let failures = min((self.failedWebSnapshots[id] ?? 0) + 1, 3)
+                    let changed = self.failedWebSnapshots[id] != failures
+                    self.failedWebSnapshots[id] = failures
+                    if failures == 3 && changed {
+                        self.lock.withLock {
+                            self.webImages[id] = nil
+                            self.webErrors[id] = "Could not render the browser source."
+                        }
+                        self.onContentChanged?()
+                    }
+                    return
+                }
+                self.failedWebSnapshots[id] = nil
+                self.lock.withLock {
+                    self.webImages[id] = cgImage
+                    self.webErrors[id] = nil
+                }
                 self.onContentChanged?()
             }
         }
@@ -529,6 +593,37 @@ private final class WindowCameraCapture: NSObject, SCStreamOutput, SCStreamDeleg
 }
 
 private final class OverlayWebPolicy: NSObject, WKNavigationDelegate, WKUIDelegate {
+    enum State {
+        case loading, ready, failed(String)
+    }
+    var onState: ((WKWebView, State) -> Void)?
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        onState?(webView, .loading)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        onState?(webView, .ready)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        reportFailure(webView, error: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        reportFailure(webView, error: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        onState?(webView, .failed("Browser source stopped. Reconnecting…"))
+    }
+
+    private func reportFailure(_ webView: WKWebView, error: Error) {
+        let failure = error as NSError
+        guard failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
+        onState?(webView, .failed("Browser source could not load. Reconnecting…"))
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let frame = action.targetFrame, let url = action.request.url, !action.shouldPerformDownload else {
@@ -543,6 +638,11 @@ private final class OverlayWebPolicy: NSObject, WKNavigationDelegate, WKUIDelega
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         let allowedURL = !response.isForMainFrame
             || response.response.url.map(WebOverlayConfiguration.isAllowedSourceURL) == true
+        if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
+            onState?(webView, .failed("Browser source returned HTTP \(http.statusCode). Reconnecting…"))
+            decisionHandler(.cancel)
+            return
+        }
         decisionHandler(allowedURL && response.canShowMIMEType ? .allow : .cancel)
     }
 

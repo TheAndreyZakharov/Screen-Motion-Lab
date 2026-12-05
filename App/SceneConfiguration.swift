@@ -984,6 +984,7 @@ struct SceneConfiguration: Codable, Equatable {
     var backgroundColor = RGBAColor(red: 0.055, green: 0.13, blue: 0.42, alpha: 1)
     var backgroundGradient: BackgroundGradientConfiguration? = .screenMotion
     var backgroundImageBookmark: Data?
+    var sourceFallbackBookmark: Data?
     // Optional to keep profiles created before foreground opacity was added readable.
     var windowOpacityPreference: Float?
     // Optional to preserve decoding for profiles created before active-window highlighting.

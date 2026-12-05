@@ -32,6 +32,7 @@ struct PreviewUniforms {
     float4 colorSpace;
     float4 blur;
     uint4 alwaysBlur;
+    float4 placeholder;
 };
 
 float3 pqToLinear(float3 encoded) {
@@ -223,6 +224,30 @@ vertex PreviewVertex previewVertex(uint vertexID [[vertex_id]]) {
     return out;
 }
 
+float4 sourcePlaceholder(float2 uv, float aspect, float phase, bool hasMedia, texture2d<float> media) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 background = float3(0.045, 0.049, 0.065);
+    if (hasMedia) {
+        float mediaAspect = float(media.get_width()) / max(float(media.get_height()), 1.0);
+        float2 crop = float2(min(aspect / mediaAspect, 1.0), min(mediaAspect / aspect, 1.0));
+        float4 image = media.sample(linearSampler, 0.5 + (uv - 0.5) * crop);
+        background = mix(background, clamp(image.rgb / max(image.a, 0.0001), 0.0, 1.0) * 0.76, image.a);
+    }
+    float2 point = (uv - 0.5) * float2(max(aspect, 1.0), max(1.0 / aspect, 1.0));
+    float distance = abs(length(point) - 0.072);
+    float feather = max(fwidth(distance), 0.001);
+    float ring = 1.0 - smoothstep(0.008 - feather, 0.008 + feather, distance);
+    float turn = fract(atan2(point.y, point.x) / 6.2831853 - phase + 1.0);
+    float highlight = smoothstep(0.13, 0.92, turn);
+    return float4(mix(background, float3(0.91, 0.92, 1.0), ring * (0.18 + 0.82 * highlight)), 1.0);
+}
+
+float4 placeholderWorkingColor(float4 color, constant PreviewUniforms& uniforms) {
+    if (uniforms.colorSpace.y > 0.5) color.rgb = sdrToLinearP3(color.rgb);
+    if (uniforms.colorSpace.x > 0.5) color.rgb *= 0.0203;
+    return color;
+}
+
 struct LiveOverlayUniforms {
     float4 rect;       // normalized output rectangle, top-left origin
     float4 crop;       // normalized source crop
@@ -232,6 +257,7 @@ struct LiveOverlayUniforms {
     float padding;
     float frameCornerRadius;
     float outputAspect;
+    float4 placeholder;
 };
 
 fragment float4 liveOverlayFragment(
@@ -278,7 +304,10 @@ fragment float4 liveOverlayFragment(
     }
     float2 uv = parameters.crop.xy + local * parameters.crop.zw;
     float4 color;
-    if (parameters.padding > 0.0) {
+    if (parameters.placeholder.x > 0.5) {
+        float aspect = parameters.outputAspect * parameters.rect.z / max(parameters.rect.w, 0.0001);
+        color = sourcePlaceholder(local, aspect, parameters.placeholder.y, parameters.placeholder.z > 0.5, overlay);
+    } else if (parameters.padding > 0.0) {
         float4 sum = float4(0.0);
         float weightSum = 0.0;
         for (int y = -3; y <= 3; ++y) {
@@ -489,10 +518,12 @@ fragment float4 previewFragment(
     texture2d<float> blurredFrame [[texture(1)]],
     texture2d<float> backgroundImage [[texture(3)]],
     texture2d<float> cursorImage [[texture(4)]],
+    texture2d<float> fallbackImage [[texture(5)]],
     constant PreviewUniforms& uniforms [[buffer(0)]],
     constant float4* blurMasks [[buffer(1)]],
     constant float4* privacyMasks [[buffer(2)]],
-    constant float4* alwaysBlurMasks [[buffer(3)]]
+    constant float4* alwaysBlurMasks [[buffer(3)]],
+    constant float4* missingDisplays [[buffer(4)]]
 ) {
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     if (uniforms.safety.z != 0) {
@@ -550,6 +581,19 @@ fragment float4 previewFragment(
         return finishFrameOutput(backgroundPixel(in.uv, backgroundImage, uniforms), in.uv, uniforms);
     }
     const float2 sourceUV = foreground.xy + compositionUV * foreground.zw;
+    const bool sourceMissing = uniforms.placeholder.x > 0.5;
+    if (!sourceMissing) {
+        for (uint index = 0; index < uint(uniforms.placeholder.w); ++index) {
+            float4 display = missingDisplays[index];
+            float2 local = (sourceUV - display.xy) / display.zw;
+            if (all(local >= 0.0) && all(local <= 1.0)) {
+                float displayAspect = sourceAspect * display.z / max(display.w, 0.0001);
+                float4 placeholder = sourcePlaceholder(local, displayAspect, uniforms.placeholder.y,
+                                                       uniforms.placeholder.z > 0.5, fallbackImage);
+                return finishFrameOutput(placeholderWorkingColor(placeholder, uniforms), in.uv, uniforms);
+            }
+        }
+    }
 
     bool shouldBlur = uniforms.modes.x == 3;
     bool isPrivate = false;
@@ -582,7 +626,10 @@ fragment float4 previewFragment(
     }
 
     float4 sourceColor;
-    if (isPrivate) {
+    if (sourceMissing) {
+        sourceColor = placeholderWorkingColor(sourcePlaceholder(compositionUV, sourceAspect, uniforms.placeholder.y,
+            uniforms.placeholder.z > 0.5, fallbackImage), uniforms);
+    } else if (isPrivate) {
         float3 privacyFill = uniforms.colorSpace.y > 0.5
             ? sdrToLinearP3(float3(0.075, 0.085, 0.105))
             : float3(0.075, 0.085, 0.105);
@@ -596,6 +643,7 @@ fragment float4 previewFragment(
     }
 
     if (uniforms.modes.y == 0) {
+        if (sourceMissing) return finishFrameOutput(sourceColor, in.uv, uniforms);
         // The multi-display canvas is transparent between physical displays.
         // Fill those uncovered pixels with the scene background rather than black.
         const float coverage = sampleFrame(frame, linearSampler, sourceUV, uniforms).a;
@@ -642,7 +690,8 @@ fragment float4 previewFragment(
     if (borderWidth > 0.0 && distance < 0.0 && distance > -borderWidth) {
         composed = mix(composed, uniforms.borderColor, 0.75);
     }
-    return finishFrameOutput(compositeCursor(composed, sourceUV, contentSize, foreground, cursorImage, uniforms), in.uv, uniforms);
+    return finishFrameOutput(sourceMissing ? composed
+        : compositeCursor(composed, sourceUV, contentSize, foreground, cursorImage, uniforms), in.uv, uniforms);
 }
 
 fragment float4 presentFragment(

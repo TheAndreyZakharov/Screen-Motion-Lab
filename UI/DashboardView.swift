@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 private enum LabSection: String, CaseIterable {
     case dashboard = "Capture"
+    case checks = "Live Checks"
     case scene = "Scene"
     case camera = "Camera"
     case appearance = "Appearance"
@@ -23,6 +24,7 @@ private enum LabSection: String, CaseIterable {
     var symbol: String {
         switch self {
         case .dashboard: "square.grid.2x2.fill"
+        case .checks: "checkmark.circle"
         case .scene: "rectangle.on.rectangle"
         case .camera: "viewfinder"
         case .appearance: "sparkles"
@@ -238,7 +240,7 @@ struct DashboardView: View {
         }
         .onChange(of: selection) { _, newValue in
             if newValue != .dashboard && newValue != .output && newValue != .audio
-                && newValue != .webcam && newValue != .integrations {
+                && newValue != .webcam && newValue != .integrations && newValue != .checks {
                 advancedNavigationExpanded = true
             }
         }
@@ -332,6 +334,7 @@ struct DashboardView: View {
                     .padding(.bottom, 5)
 
                 sectionButton(.dashboard)
+                sectionButton(.checks)
                 sectionButton(.output)
                 sectionButton(.audio)
                 sectionButton(.webcam)
@@ -606,20 +609,21 @@ struct DashboardView: View {
         }
     }
 
-    private func chooseBackgroundImage() {
+    private func chooseBackgroundImage(forMissingSource: Bool = false) {
         let panel = NSOpenPanel()
-        panel.title = "Choose a Background Photo, GIF, or Video"
+        panel.title = forMissingSource ? "Choose a Source Fallback" : "Choose a Background Photo, GIF, or Video"
         panel.allowedContentTypes = [.image, .movie]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             do {
-                configuration.scene.backgroundImageBookmark = try url.bookmarkData(
-                    options: [],
-                    includingResourceValuesForKeys: nil,
-                    relativeTo: nil
-                )
+                let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                if forMissingSource {
+                    configuration.scene.sourceFallbackBookmark = bookmark
+                } else {
+                    configuration.scene.backgroundImageBookmark = bookmark
+                }
             } catch {
                 profileError = error.localizedDescription
             }
@@ -805,7 +809,7 @@ struct DashboardView: View {
                         .buttonStyle(.bordered)
                 }
 
-                if model.isCapturing {
+                if model.isCapturing || model.isShowingSourcePlaceholder {
                     Button(role: .destructive) {
                         Task { await model.stopCapture() }
                     } label: {
@@ -1098,6 +1102,8 @@ struct DashboardView: View {
                 diagnosticsPanel
             case .general:
                 generalPanel
+            case .checks:
+                liveChecksPanel
             case .dashboard:
                 liveOutput
             }
@@ -1253,6 +1259,19 @@ struct DashboardView: View {
 
     private var generalPanel: some View {
         VStack(spacing: 14) {
+            SettingsCard(title: "Replay clips", subtitle: "Save recent live output as an MP4 using the recording audio settings in Output.") {
+                ReplaySettingsControls(replay: model.replayBuffer) { selection = .hotkeys }
+            }
+            SettingsCard(title: "Missing source", subtitle: "Keep the source in place with a loading indicator while it reconnects.") {
+                HStack {
+                    Button(configuration.scene.sourceFallbackBookmark == nil ? "Choose photo, GIF or video…" : "Replace media…") {
+                        chooseBackgroundImage(forMissingSource: true)
+                    }
+                    if configuration.scene.sourceFallbackBookmark != nil {
+                        Button("Use default") { configuration.scene.sourceFallbackBookmark = nil }
+                    }
+                }
+            }
             SettingsCard(title: "Window behavior", subtitle: "Keep Screen Motion Lab running when you click the red close button.") {
                 Toggle("Hide Dock icon when closing the main window", isOn: $hidesDockIconOnClose)
                 Text("When off, the button minimizes the window to the Dock. When on, reopen the window from the Screen Motion Lab menu bar icon.")
@@ -1988,6 +2007,9 @@ struct DashboardView: View {
 
     private var audioControls: some View {
         VStack(spacing: 14) {
+            SettingsCard(title: "Microphone monitoring", subtitle: "Listen to your microphone through the Mac’s audio output.") {
+                MicrophoneMonitorControls(model: model, monitor: model.microphoneMonitor, configuration: configuration)
+            }
             if !model.outputsSystemAudioToOBS {
                 Label("Turn on computer audio in Output to unlock these controls.", systemImage: "speaker.slash")
                     .font(.system(size: 12))
@@ -2880,6 +2902,22 @@ struct DashboardView: View {
         }
     }
 
+    private var liveChecksPanel: some View {
+        VStack(spacing: 14) {
+            SettingsCard(title: "Live status", subtitle: "Green is ready, yellow needs attention, red indicates an error.") {
+                Button("Open compact monitor", systemImage: "macwindow") { openWindow(id: "live-checks") }
+                LiveChecksView(model: model, configuration: configuration, audioBridge: obsSystemAudioBridge,
+                               microphone: model.microphoneMonitor, replay: model.replayBuffer)
+            }
+            HStack(spacing: 12) {
+                MetricCard(title: "SYSTEM CPU", value: model.systemCPUPercent.map { "\(Int($0))%" } ?? "—", symbol: "cpu", accent: .labViolet)
+                MetricCard(title: "CAPTURE FPS", value: "\(model.frameRate)", symbol: "waveform.path", accent: .labBlue)
+                MetricCard(title: "OUTPUT FPS", value: "\(model.outputFrameRate)", symbol: "display", accent: .labGreen)
+                MetricCard(title: "RENDER SKIPS", value: "\(model.droppedRenderFrames)", symbol: "arrow.down.to.line", accent: .labOrange)
+            }
+        }
+    }
+
     private var performancePanel: some View {
         VStack(spacing: 14) {
             HStack(spacing: 12) {
@@ -2933,7 +2971,7 @@ struct DashboardView: View {
         VStack(spacing: 14) {
             SettingsCard(title: "Global shortcuts", subtitle: "Shortcuts work while Screen Motion Lab is in the background. Click a combination and press the new keys.") {
                 HStack {
-                    Text("Registered shortcuts are stored locally and checked for duplicate assignments.")
+                    Text("For a control deck, assign the same combination to a Hotkey action in its app. F13–F20 also work by themselves.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                     Spacer()
                     Button("Restore defaults") { model.restoreDefaultShortcuts() }
@@ -2959,20 +2997,43 @@ struct DashboardView: View {
                             shortcut: shortcut,
                             recordingAction: $recordingShortcutAction,
                             onCapture: { action, keyCode, modifiers in
-                                model.updateShortcut(action, keyCode: keyCode, modifiers: modifiers)
+                                model.updateShortcut(action, keyCode: keyCode, modifiers: modifiers, enabled: true)
                             },
                             onRecordingChanged: { model.setShortcutRecording($0) }
                         )
                         .frame(width: 168, height: 30)
+                        Menu {
+                            ForEach(GlobalShortcut.macroKeys, id: \.code) { key in
+                                Button(key.label) {
+                                    recordingShortcutAction = nil
+                                    model.setShortcutRecording(false)
+                                    model.updateShortcut(shortcut.action, keyCode: key.code, modifiers: 0, enabled: true)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "keyboard")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Assign F13–F20")
+                        .accessibilityLabel("Assign an extended function key")
                     }
                     .padding(.vertical, 5)
                     if shortcut.action != model.shortcuts.last?.action { Divider().opacity(0.5) }
+                }
+                if let error = model.shortcutError {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 11)).foregroundStyle(Color.labOrange)
                 }
                 if model.shortcuts.contains(where: { model.shortcutRegistration[$0.action] == .unavailable }) {
                     Label("macOS or another app is using one or more combinations. Assign a different key combination to those actions.", systemImage: "exclamationmark.triangle")
                         .font(.system(size: 11)).foregroundStyle(Color.labOrange)
                 }
             }
+        }
+        .onDisappear {
+            recordingShortcutAction = nil
+            model.setShortcutRecording(false)
         }
     }
 
@@ -3057,6 +3118,7 @@ struct DashboardView: View {
     private func sectionDescription(_ section: LabSection) -> String {
         switch section {
         case .dashboard: "Live status and output"
+        case .checks: "Check your sources, connections and frame delivery"
         case .scene: "Choose the source, background and blur layers"
         case .camera: "Control focus, zoom and motion behavior"
         case .appearance: "Style the final frame and window treatment"
@@ -3611,6 +3673,11 @@ private struct ShortcutRecorder: NSViewRepresentable {
         else if !shouldRecord && field.isRecording { field.cancelRecording() }
     }
 
+    static func dismantleNSView(_ field: ShortcutCaptureTextField, coordinator: Coordinator) {
+        field.onRecordingChanged = nil
+        field.cancelRecording()
+    }
+
     final class Coordinator {
         var onCaptured: ((UInt32, UInt32) -> Void)?
         var onCancelled: (() -> Void)?
@@ -3672,8 +3739,8 @@ private final class ShortcutCaptureTextField: NSTextField {
             return
         }
         let modifiers = ShortcutModifier.from(event.modifierFlags)
-        guard modifiers != 0 else {
-            stringValue = "Include a modifier key"
+        guard GlobalShortcut.canRegister(keyCode: UInt32(event.keyCode), modifiers: modifiers) else {
+            stringValue = "Use a modifier or F13–F20"
             return
         }
         onCaptured?(UInt32(event.keyCode), modifiers)
@@ -3686,7 +3753,7 @@ private final class ShortcutCaptureTextField: NSTextField {
         stringValue = "Press shortcut…"
         window?.makeFirstResponder(self)
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isRecording else { return event }
+            guard let self, self.isRecording, event.window === self.window else { return event }
             self.capture(event)
             return nil
         }

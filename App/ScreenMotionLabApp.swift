@@ -67,6 +67,13 @@ struct ScreenMotionLabApp: App {
         }
         .defaultSize(width: 1120, height: 630)
 
+        Window("Live Checks", id: "live-checks") {
+            LiveChecksWindow(model: model)
+                .preferredColorScheme(interfaceColorScheme)
+        }
+        .defaultSize(width: 245, height: 200)
+        .windowResizability(.contentMinSize)
+
         MenuBarExtra("Screen Motion Lab", systemImage: "viewfinder") {
             MenuBarControls(model: model, configuration: model.configurationStore, applicationDelegate: applicationDelegate)
                 .onAppear { applicationDelegate.model = model }

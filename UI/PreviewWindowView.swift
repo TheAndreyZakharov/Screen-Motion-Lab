@@ -114,7 +114,7 @@ struct PreviewWindowView: View {
     }
 }
 
-private struct PreviewWindowLevel: NSViewRepresentable {
+struct PreviewWindowLevel: NSViewRepresentable {
     let isOnTop: Bool
 
     func makeNSView(context: Context) -> NSView {

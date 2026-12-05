@@ -23,6 +23,7 @@ private final class AudioTapMeterState: @unchecked Sendable {
 @MainActor
 final class OBSSystemAudioBridge: ObservableObject {
     @Published private(set) var isActive = false
+    private(set) var hasError = false
     @Published private(set) var status = "System audio for OBS is off"
     @Published private(set) var deviceUID: String?
     @Published private(set) var systemAudioLevelDB: Double = -60
@@ -147,6 +148,7 @@ final class OBSSystemAudioBridge: ObservableObject {
 
         deviceUID = uid
         isActive = true
+        hasError = false
         status = "System audio is available to OBS as \(deviceName)"
         meterRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -168,10 +170,12 @@ final class OBSSystemAudioBridge: ObservableObject {
         deviceUID = nil
         excludedProcessObjectIDs.removeAll()
         isActive = false
+        hasError = false
         status = "System audio for OBS is off"
     }
 
-    func report(_ message: String) {
+    func report(_ message: String, isError: Bool = false) {
+        hasError = isError
         status = message
     }
 

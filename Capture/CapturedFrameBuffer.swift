@@ -8,6 +8,7 @@ struct CapturedFrameMetadata: Equatable {
     let contentScale: CGFloat
     let scaleFactor: CGFloat
     let screenRect: CGRect?
+    var unavailableDisplays: [SIMD4<Float>] = []
 
     var contentPixelSize: CGSize {
         let scale = contentScale * scaleFactor
@@ -49,12 +50,16 @@ struct FrameSnapshot {
     let generation: UInt64
     let epoch: UInt64
     let metadata: CapturedFrameMetadata?
+    let sourceUnavailable: Bool
+    let isSourcePlaceholder: Bool
 }
 
 final class CapturedFrameBuffer {
     private let lock = NSLock()
     private var storedPixelBuffer: CVPixelBuffer?
     private var storedPresentationTime = CMTime.invalid
+    private var storedSourceUnavailable = false
+    private var storedIsSourcePlaceholder = false
     private var storedMetadata: CapturedFrameMetadata?
     private var storedGeneration: UInt64 = 0
     private var storedEpoch: UInt64 = 0
@@ -101,7 +106,9 @@ final class CapturedFrameBuffer {
             presentationTime: storedPresentationTime,
             generation: storedGeneration,
             epoch: storedEpoch,
-            metadata: storedMetadata
+            metadata: storedMetadata,
+            sourceUnavailable: storedSourceUnavailable,
+            isSourcePlaceholder: storedIsSourcePlaceholder
         )
     }
 
@@ -109,17 +116,20 @@ final class CapturedFrameBuffer {
         _ pixelBuffer: CVPixelBuffer,
         presentationTime: CMTime = .invalid,
         metadata: CapturedFrameMetadata? = nil,
-        ifEpoch expectedEpoch: UInt64? = nil
+        ifEpoch expectedEpoch: UInt64? = nil,
+        isSourcePlaceholder: Bool = false
     ) {
         lock.lock()
         if let expectedEpoch, storedEpoch != expectedEpoch {
             lock.unlock()
             return
         }
-        let availabilityChanged = storedPixelBuffer == nil
+        let availabilityChanged = storedPixelBuffer == nil || storedIsSourcePlaceholder != isSourcePlaceholder
         storedPixelBuffer = pixelBuffer
         storedPresentationTime = presentationTime
         storedMetadata = metadata
+        storedSourceUnavailable = false
+        storedIsSourcePlaceholder = isSourcePlaceholder
         storedGeneration &+= 1
         let callbacks = Array(frameObservers.values)
         let availabilityCallbacks = availabilityChanged ? Array(availabilityObservers.values) : []
@@ -128,15 +138,24 @@ final class CapturedFrameBuffer {
             presentationTime: presentationTime,
             generation: storedGeneration,
             epoch: storedEpoch,
-            metadata: metadata
+            metadata: metadata,
+            sourceUnavailable: false,
+            isSourcePlaceholder: isSourcePlaceholder
         )
         lock.unlock()
         callbacks.forEach { $0(snapshot) }
         availabilityCallbacks.forEach { $0(true) }
     }
 
-    func clear() {
+    func clear(sourceUnavailable: Bool = false, preserveUnavailable: Bool = false) {
         lock.lock()
+        let unavailable = sourceUnavailable || (preserveUnavailable && storedSourceUnavailable)
+        if unavailable && storedSourceUnavailable && storedPixelBuffer == nil {
+            lock.unlock()
+            return
+        }
+        storedSourceUnavailable = unavailable
+        storedIsSourcePlaceholder = false
         let availabilityChanged = storedPixelBuffer != nil
         storedPixelBuffer = nil
         storedPresentationTime = .invalid
@@ -150,7 +169,9 @@ final class CapturedFrameBuffer {
             presentationTime: .invalid,
             generation: storedGeneration,
             epoch: storedEpoch,
-            metadata: nil
+            metadata: nil,
+            sourceUnavailable: unavailable,
+            isSourcePlaceholder: false
         )
         lock.unlock()
         callbacks.forEach { $0(snapshot) }

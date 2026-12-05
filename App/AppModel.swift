@@ -32,6 +32,7 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
     case toggleEntireFrameBlur
     case toggleWebcam
     case toggleWebcamBlur
+    case saveReplay
 
     var id: String { rawValue }
     var title: String {
@@ -58,6 +59,7 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
         case .toggleEntireFrameBlur: "Toggle entire frame blur"
         case .toggleWebcam: "Toggle webcam"
         case .toggleWebcamBlur: "Toggle webcam blur"
+        case .saveReplay: "Save replay clip"
         }
     }
 }
@@ -77,7 +79,19 @@ struct GlobalShortcut: Codable, Equatable, Identifiable {
     var isEnabled = true
 
     var id: ShortcutAction { action }
-    var keyLabel: String { KeyCodeNames.name(for: keyCode) }
+    static let macroKeys: [(code: UInt32, label: String)] = [
+        (UInt32(kVK_F13), "F13"), (UInt32(kVK_F14), "F14"), (UInt32(kVK_F15), "F15"),
+        (UInt32(kVK_F16), "F16"), (UInt32(kVK_F17), "F17"), (UInt32(kVK_F18), "F18"),
+        (UInt32(kVK_F19), "F19"), (UInt32(kVK_F20), "F20")
+    ]
+
+    static func canRegister(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        modifiers != 0 || macroKeys.contains(where: { $0.code == keyCode })
+    }
+
+    var keyLabel: String {
+        Self.macroKeys.first(where: { $0.code == keyCode })?.label ?? KeyCodeNames.name(for: keyCode)
+    }
     var combinationLabel: String {
         var label = ""
         if modifiers & ShortcutModifier.control != 0 { label += "⌃" }
@@ -109,7 +123,8 @@ struct GlobalShortcut: Codable, Equatable, Identifiable {
         .init(action: .toggleBackgroundBlur, keyCode: 11, modifiers: ShortcutModifier.standard),
         .init(action: .toggleEntireFrameBlur, keyCode: 14, modifiers: ShortcutModifier.standard),
         .init(action: .toggleWebcam, keyCode: 47, modifiers: ShortcutModifier.standard),
-        .init(action: .toggleWebcamBlur, keyCode: 43, modifiers: ShortcutModifier.standard)
+        .init(action: .toggleWebcamBlur, keyCode: 43, modifiers: ShortcutModifier.standard),
+        .init(action: .saveReplay, keyCode: 7, modifiers: ShortcutModifier.standard, isEnabled: false)
     ]
 }
 
@@ -313,9 +328,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var frameRate = 0
     @Published private(set) var outputFrameRate = 0
     @Published private(set) var hasFrame = false
+    @Published private(set) var isShowingSourcePlaceholder = false
     @Published private(set) var droppedRenderFrames: UInt64 = 0
     @Published private(set) var frameLatencyMilliseconds: Double?
     @Published private(set) var processCPUPercent: Double = 0
+    @Published private(set) var systemCPUPercent: Double?
+    @Published private(set) var recentRenderSkips: UInt64 = 0
     @Published private(set) var processMemoryMegabytes: Double = 0
     @Published private(set) var outputSize = "—"
     @Published private(set) var sourceSize = "—"
@@ -355,6 +373,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isOBSVirtualCameraStarting = false
     @Published private(set) var isEmergencyPrivacyShieldActive = false
     @Published private(set) var isEmergencyShortcutRegistered = false
+    @Published private(set) var shortcutError: String?
     @Published private(set) var shortcutRegistration: [ShortcutAction: ShortcutRegistrationStatus] = [:]
     @Published private(set) var shortcuts = GlobalShortcut.defaults
     @Published private(set) var isCameraPaused = false
@@ -395,6 +414,8 @@ final class AppModel: ObservableObject {
     let frameBuffer = CapturedFrameBuffer()
     let outputFrameBuffer = CapturedFrameBuffer()
     let liveOverlaySources = LiveOverlaySources()
+    let microphoneMonitor = MicrophoneMonitor()
+    private(set) lazy var replayBuffer = ReplayBuffer(frames: outputFrameBuffer)
     let configurationStore: ConfigurationStore
     let obsWebSocketClient: OBSWebSocketClient
     let obsSystemAudioBridge: OBSSystemAudioBridge
@@ -432,6 +453,7 @@ final class AppModel: ObservableObject {
     private static let obsMicrophoneChannelModeKey = "screenMotionLab.obsMicrophoneChannelMode"
     private var sourceFrame: CGRect?
     @Published private(set) var sourceDisplayID: CGDirectDisplayID?
+    private var disconnectedDisplayID: CGDirectDisplayID?
     private var windowRefreshTask: Task<Void, Never>?
     private var isRefreshingWindowCatalog = false
     private var windowCatalogRefreshRequested = false
@@ -555,6 +577,8 @@ final class AppModel: ObservableObject {
     }
 
     private func performShutdown() async {
+        microphoneMonitor.stop()
+        await replayBuffer.shutdown()
         screenPermissionRecheckTask?.cancel()
         SCContentSharingPicker.shared.isActive = false
         if let pickerObserver { SCContentSharingPicker.shared.remove(pickerObserver) }
@@ -696,7 +720,7 @@ final class AppModel: ObservableObject {
                 _ = try obsSystemAudioBridge.start()
                 obsSystemAudioBridge.report("Local audio device is ready. In OBS, add Audio Input Capture and select Screen Motion Lab System Audio.")
             } catch {
-                obsSystemAudioBridge.report("Local audio device could not start: \(error.localizedDescription)")
+                obsSystemAudioBridge.report("Local audio device could not start: \(error.localizedDescription)", isError: true)
             }
             return
         }
@@ -726,7 +750,7 @@ final class AppModel: ObservableObject {
                 ? "System audio and the selected microphone are routed to the selected OBS scene."
                 : "System audio is routed to the selected OBS scene.")
         } catch {
-            obsSystemAudioBridge.report("OBS system audio setup failed: \(error.localizedDescription)")
+            obsSystemAudioBridge.report("OBS system audio setup failed: \(error.localizedDescription)", isError: true)
         }
     }
 
@@ -767,7 +791,7 @@ final class AppModel: ObservableObject {
             do {
                 try await self.obsWebSocketClient.setSystemAudioInputVolume(Double(clamped) / 100)
             } catch {
-                self.obsSystemAudioBridge.report("Could not change OBS audio volume: \(error.localizedDescription)")
+                self.obsSystemAudioBridge.report("Could not change OBS audio volume: \(error.localizedDescription)", isError: true)
             }
             self.obsSystemAudioVolumeTask = nil
         }
@@ -788,7 +812,7 @@ final class AppModel: ObservableObject {
             do {
                 try await self.obsWebSocketClient.setMicrophoneInputVolume(Double(clamped) / 100)
             } catch {
-                self.obsSystemAudioBridge.report("Could not change microphone volume: \(error.localizedDescription)")
+                self.obsSystemAudioBridge.report("Could not change microphone volume: \(error.localizedDescription)", isError: true)
             }
             self.obsMicrophoneVolumeTask = nil
         }
@@ -868,7 +892,7 @@ final class AppModel: ObservableObject {
         shouldRemoveOBSAudioInputsOnReconnect = removalError != nil
         obsSystemAudioBridge.stop()
         if let removalError {
-            obsSystemAudioBridge.report("The local audio route stopped, but OBS could not remove its sources: \(removalError)")
+            obsSystemAudioBridge.report("The local audio route stopped, but OBS could not remove its sources: \(removalError)", isError: true)
         } else {
             obsSystemAudioBridge.report("The local audio route stopped and its OBS sources were removed.")
         }
@@ -934,7 +958,7 @@ final class AppModel: ObservableObject {
                         self.obsSystemAudioBridge.markManagedOBSInputsExist(false)
                         self.obsSystemAudioBridge.report("The local route is stopped; stale OBS audio sources were removed.")
                     } catch {
-                        self.obsSystemAudioBridge.report("OBS audio source cleanup is still pending: \(error.localizedDescription)")
+                        self.obsSystemAudioBridge.report("OBS audio source cleanup is still pending: \(error.localizedDescription)", isError: true)
                     }
                 }
                 guard self.outputsSystemAudioToOBS else { return }
@@ -949,7 +973,7 @@ final class AppModel: ObservableObject {
                     self.obsSystemAudioBridge.report("OBS audio sources were restored in the selected scene.")
                     self.recordDiagnostic("OBS system audio source restored")
                 } catch {
-                    self.obsSystemAudioBridge.report("OBS reconnected, but its audio sources could not be restored: \(error.localizedDescription)")
+                    self.obsSystemAudioBridge.report("OBS reconnected, but its audio sources could not be restored: \(error.localizedDescription)", isError: true)
                     self.recordDiagnostic("OBS audio source recovery failed", details: error.localizedDescription)
                 }
             }
@@ -1046,11 +1070,16 @@ final class AppModel: ObservableObject {
         outputFrameAvailabilityObserverID = outputFrameBuffer.addAvailabilityObserver { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let latestFrameIsAvailable = self.outputFrameBuffer.latest.pixelBuffer != nil
+                let snapshot = self.outputFrameBuffer.latest
+                let latestFrameIsAvailable = snapshot.pixelBuffer != nil
+                if snapshot.isSourcePlaceholder != self.isShowingSourcePlaceholder {
+                    self.isShowingSourcePlaceholder = snapshot.isSourcePlaceholder
+                }
                 if self.hasFrame != latestFrameIsAvailable {
                     self.hasFrame = latestFrameIsAvailable
                 }
                 self.resumeSyphonAfterSafeFrameRefreshIfReady()
+                self.updateReplayCapture()
             }
         }
         updateRenderer()
@@ -1149,6 +1178,10 @@ final class AppModel: ObservableObject {
                     guard let self, !self.isShuttingDown else { return }
                     let previous = self.lastAppliedCaptureSettings
                     self.lastAppliedCaptureSettings = scene
+                    self.updateReplayCapture()
+                    if previous.microphoneDeviceID != scene.microphoneDeviceID {
+                        self.microphoneMonitor.stop()
+                    }
                     if previous.webcam.enabled != scene.webcam.enabled
                         || previous.webcam.deviceID != scene.webcam.deviceID
                         || previous.webcamOnly != scene.webcamOnly
@@ -1259,12 +1292,10 @@ final class AppModel: ObservableObject {
                 self?.handleFrame(width: width, height: height, frameRate: frameRate)
             }
         }
-        controller.onAudioSample = { [weak recorder] outputType, sampleBuffer in
-            if outputType == .audio {
-                recorder?.appendAudio(sampleBuffer, source: .system)
-            } else {
-                recorder?.appendAudio(sampleBuffer, source: .microphone)
-            }
+        controller.onAudioSample = { [weak recorder, replayAudio = replayBuffer.audio] outputType, sampleBuffer in
+            let source: RecordingAudioSource = outputType == .audio ? .system : .microphone
+            recorder?.appendAudio(sampleBuffer, source: source)
+            replayAudio.append(sampleBuffer, source: source)
         }
         pickerObserver = SharingPickerObserver(model: self)
         SCContentSharingPicker.shared.add(pickerObserver)
@@ -1295,6 +1326,34 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private static func systemCPUTicks() -> [UInt32]? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        let ticks = info.cpu_ticks
+        return [ticks.0, ticks.1, ticks.2, ticks.3]
+    }
+
+    func updateReplayCapture() {
+        guard !isShuttingDown else { return }
+        replayBuffer.update(
+            live: !isSystemSleeping && status != .stopping
+                && ((hasActiveStream && hasFrame) || isShowingSourcePlaceholder),
+            scene: configurationStore.scene
+        )
+    }
+
+    func startMicrophoneMonitoring() async {
+        await microphoneMonitor.start(deviceUID: configurationStore.scene.microphoneDeviceID)
+    }
+
     private func startPerformanceMonitoring() {
         performanceMonitoringTask?.cancel()
         let residentMemory = Double(Self.currentProcessResidentBytes()) / 1_048_576
@@ -1307,6 +1366,7 @@ final class AppModel: ObservableObject {
             var previousGeneration = outputFrameBuffer.latest.generation
             var previousLatencySourceGeneration: UInt64? = self?.frameBuffer.latest.generation
             var previousCPUSeconds = Self.currentProcessCPUSeconds()
+            var previousSystemTicks = Self.systemCPUTicks()
             var wasCapturing = self?.hasActiveStream ?? false
             while !Task.isCancelled {
                 let interval: UInt64 = self?.hasActiveStream == true ? 1_000_000_000 : 5_000_000_000
@@ -1321,6 +1381,16 @@ final class AppModel: ObservableObject {
                 let snapshot = outputFrameBuffer.latest
                 let sourceSnapshot = self.frameBuffer.latest
                 let isCapturing = self.hasActiveStream
+                let ticks = Self.systemCPUTicks()
+                if let ticks, let previous = previousSystemTicks {
+                    let deltas = zip(ticks, previous).map { UInt64($0 &- $1) }
+                    let total = deltas.reduce(0, +)
+                    if total > 0 {
+                        let percent = (100 * Double(total - deltas[Int(CPU_STATE_IDLE)]) / Double(total)).rounded()
+                        if self.systemCPUPercent != percent { self.systemCPUPercent = percent }
+                    }
+                }
+                previousSystemTicks = ticks
                 if isCapturing != wasCapturing {
                     previousTime = now
                     previousGeneration = snapshot.generation
@@ -1339,6 +1409,8 @@ final class AppModel: ObservableObject {
                         : Int((Double(generatedFrames) / elapsed).rounded())
                     if self.outputFrameRate != outputRate { self.outputFrameRate = outputRate }
                     let droppedFrames = self.renderEngine.droppedFrames
+                    let recent = droppedFrames >= self.droppedRenderFrames ? droppedFrames - self.droppedRenderFrames : 0
+                    if self.recentRenderSkips != recent { self.recentRenderSkips = recent }
                     if self.droppedRenderFrames != droppedFrames { self.droppedRenderFrames = droppedFrames }
                     if snapshot.pixelBuffer == nil || sourceSnapshot.pixelBuffer == nil {
                         if self.frameLatencyMilliseconds != nil { self.frameLatencyMilliseconds = nil }
@@ -1394,10 +1466,8 @@ final class AppModel: ObservableObject {
         guard webcamOnlyCaptureActive else { return }
         hasActiveStream = false
         status = .failed
-        frameBuffer.clear()
-        outputFrameBuffer.clear()
+        frameBuffer.clear(sourceUnavailable: true)
         renderEngine.setCaptureActive(false)
-        suspendSyphonForSafeFrameRefresh()
     }
 
     func startWebcamOnlyCapture() async {
@@ -1422,6 +1492,7 @@ final class AppModel: ObservableObject {
         privacyProtectionAvailable = true
         configureLiveOverlays(scene)
         updateRenderer()
+        if !hasActiveStream { frameBuffer.clear(sourceUnavailable: true) }
         if resumeSyphon { setSyphonPublishing(true) }
         if AVCaptureDevice.authorizationStatus(for: .video) == .denied {
             status = .failed
@@ -1827,6 +1898,7 @@ final class AppModel: ObservableObject {
         expectedSourceGeneration: UInt64? = nil
     ) async {
         guard !isShuttingDown else { return }
+        if !isRecoveryAttempt { disconnectedDisplayID = nil }
         let captureFilter: SCContentFilter
         if configurationStore.scene.capturesAllDisplays && filter.style != .display {
             do {
@@ -1870,7 +1942,7 @@ final class AppModel: ObservableObject {
         privacyProtectionAvailable = false
         status = .starting
         sourceName = "Preparing selected source…"
-        outputFrameBuffer.clear()
+        if !isRecoveryAttempt || !frameBuffer.latest.sourceUnavailable { outputFrameBuffer.clear() }
         updateRenderer()
         captureSourceTransitionGeneration &+= 1
         let transitionGeneration = captureSourceTransitionGeneration
@@ -1916,15 +1988,15 @@ final class AppModel: ObservableObject {
         updateRenderer()
         isFrameFrozen = false
         renderEngine.setFrozen(false)
-        frameBuffer.clear()
-        outputFrameBuffer.clear()
+        frameBuffer.clear(preserveUnavailable: isRecoveryAttempt)
+        if !isRecoveryAttempt || !frameBuffer.latest.sourceUnavailable { outputFrameBuffer.clear() }
 
         do {
             try await withCaptureOperation {
                 guard !self.isShuttingDown, sourceGeneration == self.captureSourceGeneration else {
                     throw CancellationError()
                 }
-                try await self.captureController.stop(hideOutput: true)
+                try await self.captureController.stop(hideOutput: true, preservesSourcePlaceholder: isRecoveryAttempt)
             }
         } catch {
             guard !Task.isCancelled, sourceGeneration == captureSourceGeneration, !isShuttingDown else { return }
@@ -1935,8 +2007,8 @@ final class AppModel: ObservableObject {
         }
         guard !Task.isCancelled, sourceGeneration == captureSourceGeneration, !isShuttingDown else { return }
         status = .starting
-        frameBuffer.clear()
-        outputFrameBuffer.clear()
+        frameBuffer.clear(preserveUnavailable: isRecoveryAttempt)
+        if !isRecoveryAttempt || !frameBuffer.latest.sourceUnavailable { outputFrameBuffer.clear() }
 
         guard !Task.isCancelled, sourceGeneration == captureSourceGeneration else { return }
         isolatedWindowCaptureActive = false
@@ -1979,7 +2051,8 @@ final class AppModel: ObservableObject {
                     showsCursor: configurationStore.scene.capturesNativeCursor,
                     outputColorSpace: configurationStore.scene.activeOutputColorSpace,
                     capturesAllDisplays: configurationStore.scene.capturesAllDisplays
-                        && configurationStore.scene.sceneMode == .screen
+                        && configurationStore.scene.sceneMode == .screen,
+                    preservesSourcePlaceholder: isRecoveryAttempt
                 )
                 guard !Task.isCancelled, sourceGeneration == self.captureSourceGeneration else {
                     try? await captureController.stop(hideOutput: true)
@@ -2058,7 +2131,9 @@ final class AppModel: ObservableObject {
     }
 
     func stopCapture() async {
-        guard isCapturing || webcamOnlyCaptureActive else { return }
+        guard isCapturing || webcamOnlyCaptureActive || isShowingSourcePlaceholder || frameBuffer.latest.sourceUnavailable else { return }
+        disconnectedDisplayID = nil
+        replayBuffer.update(live: false, scene: configurationStore.scene)
         if webcamOnlyCaptureActive {
             webcamOnlyCaptureActive = false
             configurationStore.scene.webcamOnly = false
@@ -2084,6 +2159,10 @@ final class AppModel: ObservableObject {
         shouldResumeAfterWake = false
         selectedCaptureFilter = nil
         status = .stopping
+        if frameBuffer.latest.sourceUnavailable {
+            frameBuffer.clear()
+            setSyphonPublishing(false)
+        }
         windowRefreshTask?.cancel()
         windowRefreshTask = nil
         cameraTrackingTask?.cancel()
@@ -2272,9 +2351,10 @@ final class AppModel: ObservableObject {
             isSyphonRecoveryInProgress = false
             return
         }
-        guard privacyProtectionAvailable,
+        let frame = outputFrameBuffer.latest
+        guard (privacyProtectionAvailable || frame.isSourcePlaceholder),
               !isEmergencyPrivacyShieldActive,
-              outputFrameBuffer.latest.pixelBuffer != nil else { return }
+              frame.pixelBuffer != nil else { return }
 
         syphonSafeFrameResumePending = false
         do {
@@ -2552,14 +2632,14 @@ final class AppModel: ObservableObject {
     }
 
     func updateShortcut(_ action: ShortcutAction, keyCode: UInt32, modifiers: UInt32, enabled: Bool? = nil) {
-        guard modifiers != 0 else {
-            errorMessage = "A global shortcut must include at least one modifier key."
+        guard GlobalShortcut.canRegister(keyCode: keyCode, modifiers: modifiers) else {
+            shortcutError = "Use F13–F20 by themselves, or include a modifier key."
             return
         }
         if shortcuts.contains(where: {
             $0.action != action && $0.isEnabled && $0.keyCode == keyCode && $0.modifiers == modifiers
         }) {
-            errorMessage = "That key combination is already assigned to another action."
+            shortcutError = "That key combination is already assigned to another action."
             return
         }
         var shortcut = shortcuts.first(where: { $0.action == action })
@@ -2570,7 +2650,7 @@ final class AppModel: ObservableObject {
         shortcutSettings.update(shortcut)
         shortcuts = shortcutSettings.shortcuts
         refreshShortcutRegistration()
-        errorMessage = nil
+        shortcutError = nil
     }
 
     func setShortcutEnabled(_ action: ShortcutAction, enabled: Bool) {
@@ -2585,7 +2665,7 @@ final class AppModel: ObservableObject {
         shortcutSettings.restoreDefaults()
         shortcuts = shortcutSettings.shortcuts
         refreshShortcutRegistration()
-        errorMessage = nil
+        shortcutError = nil
     }
 
     private func refreshShortcutRegistration() {
@@ -2671,6 +2751,8 @@ final class AppModel: ObservableObject {
             configurationStore.scene.webcam.enabled.toggle()
         case .toggleWebcamBlur:
             configurationStore.scene.webcam.isBlurred.toggle()
+        case .saveReplay:
+            Task { await replayBuffer.save() }
         }
     }
 
@@ -2784,6 +2866,7 @@ final class AppModel: ObservableObject {
 
     private func handleCaptureState(_ state: ScreenCaptureController.State) {
         guard !isShuttingDown else { return }
+        defer { updateReplayCapture() }
         switch state {
         case .running(let name):
             recordDiagnostic("Capture started")
@@ -2839,7 +2922,6 @@ final class AppModel: ObservableObject {
         case .failed(let message, let domain, let code):
             recordDiagnostic("Capture failed", details: message)
             resumeSyphonAfterCaptureRecovery = resumeSyphonAfterCaptureRecovery || isSyphonPublishing
-            outputFrameBuffer.clear()
             hasActiveStream = false
             renderEngine.setCaptureActive(false)
             resetActivePerformanceMetrics()
@@ -2851,15 +2933,21 @@ final class AppModel: ObservableObject {
             renderEngine.updateCursorState(.hidden)
             smoothedCursorPosition = nil
             lastCursorUpdateTime = 0
-            suspendSyphonForSafeFrameRefresh()
             windowRefreshTask?.cancel()
             windowRefreshTask = nil
             cameraTrackingTask?.cancel()
             cameraTrackingTask = nil
             status = isSystemSleeping ? .sleeping : .failed
-            if !reportScreenPermissionError(NSError(domain: domain, code: code)) {
+            if reportScreenPermissionError(NSError(domain: domain, code: code)) {
+                frameBuffer.clear()
+                suspendSyphonForSafeFrameRefresh()
+            } else {
                 errorMessage = message
                 refreshScreenCapturePermission()
+                if !screenCapturePermissionGranted {
+                    frameBuffer.clear()
+                    suspendSyphonForSafeFrameRefresh()
+                }
             }
             if !isSystemSleeping, wakeRecoveryTask == nil, captureRecoveryTask == nil, let filter = selectedCaptureFilter {
                 scheduleCaptureRecovery(for: filter, domain: domain, code: code, message: message)
@@ -2868,6 +2956,7 @@ final class AppModel: ObservableObject {
     }
 
     private func resetActivePerformanceMetrics() {
+        if recentRenderSkips != 0 { recentRenderSkips = 0 }
         if frameRate != 0 { frameRate = 0 }
         if outputFrameRate != 0 { outputFrameRate = 0 }
         if processCPUPercent != 0 { processCPUPercent = 0 }
@@ -3150,6 +3239,9 @@ final class AppModel: ObservableObject {
                             self.scheduleOBSSystemAudioTapRefresh()
                         }
                     } else {
+                        if address.mSelector == kAudioHardwarePropertyDevices {
+                            self.microphoneMonitor.refreshOutputDevices()
+                        }
                         self.scheduleAudioRouteRefresh()
                         self.scheduleOBSSystemAudioRecovery()
                     }
@@ -3212,7 +3304,7 @@ final class AppModel: ObservableObject {
                     self.obsSystemAudioBridge.report("OBS audio sources were refreshed after an audio-device change.")
                     self.recordDiagnostic("OBS audio routes refreshed")
                 } catch {
-                    self.obsSystemAudioBridge.report("OBS audio route refresh failed: \(error.localizedDescription)")
+                    self.obsSystemAudioBridge.report("OBS audio route refresh failed: \(error.localizedDescription)", isError: true)
                     self.recordDiagnostic("OBS audio route refresh failed", details: error.localizedDescription)
                 }
                 return
@@ -3240,7 +3332,7 @@ final class AppModel: ObservableObject {
                 }
             }
             await self.cleanupOBSAudioInputsAfterRecoveryFailure()
-            self.obsSystemAudioBridge.report("OBS system audio could not be restored. Use Send system audio to OBS to retry.")
+            self.obsSystemAudioBridge.report("OBS system audio could not be restored. Use Send system audio to OBS to retry.", isError: true)
         }
     }
 
@@ -3302,7 +3394,7 @@ final class AppModel: ObservableObject {
                 }
             }
             await self.cleanupOBSAudioInputsAfterRecoveryFailure()
-            self.obsSystemAudioBridge.report("The system audio exclusion could not be refreshed. Use Send system audio to OBS to retry.")
+            self.obsSystemAudioBridge.report("The system audio exclusion could not be refreshed. Use Send system audio to OBS to retry.", isError: true)
         }
     }
 
@@ -3507,6 +3599,8 @@ final class AppModel: ObservableObject {
         captureRecoveryTask = nil
         captureRecoveryGeneration &+= 1
         isSystemSleeping = true
+        microphoneMonitor.stop()
+        updateReplayCapture()
         shouldResumeAfterWake = isCapturing && selectedCaptureFilter != nil
         recordDiagnostic("System entering sleep", details: shouldResumeAfterWake ? "Capture will resume after wake." : nil)
         resumeSyphonAfterWake = isSyphonPublishing
@@ -3630,6 +3724,8 @@ final class AppModel: ObservableObject {
                       self.captureSourceGeneration == sourceGeneration else { return }
                 self.refreshScreenCapturePermission()
                 guard self.screenCapturePermissionGranted else {
+                    self.frameBuffer.clear()
+                    self.suspendSyphonForSafeFrameRefresh()
                     self.errorMessage = "Screen Recording permission is unavailable. Restore access, then choose the capture source again."
                     self.status = .failed
                     self.recordDiagnostic("Capture recovery stopped", details: "Screen Recording permission was revoked.")
@@ -3638,7 +3734,7 @@ final class AppModel: ObservableObject {
 
                 do {
                     try await self.withCaptureOperation {
-                        try await self.captureController.stop(hideOutput: true)
+                        try await self.captureController.stop(hideOutput: true, preservesSourcePlaceholder: true)
                     }
                 } catch {
                     NSLog("Screen Motion Lab could not stop the failed capture stream: %@", error.localizedDescription)
@@ -3696,6 +3792,13 @@ final class AppModel: ObservableObject {
             return left.name.localizedCaseInsensitiveCompare(right.name) == .orderedAscending
         }
 
+        if let disconnectedDisplayID, availableDisplays.contains(where: { $0.id == disconnectedDisplayID }),
+           !previousDisplays.contains(where: { $0.id == disconnectedDisplayID }) {
+            let generation = captureSourceGeneration
+            Task { await restoreDisconnectedDisplay(disconnectedDisplayID, generation: generation) }
+            return
+        }
+
         if configurationStore.scene.capturesAllDisplays,
            isDisplayCaptureSource,
            hasActiveStream,
@@ -3720,9 +3823,7 @@ final class AppModel: ObservableObject {
         sourceFrame = nil
         privacyProtectionAvailable = false
         foregroundWindowRect = nil
-        suspendSyphonForSafeFrameRefresh()
-        frameBuffer.clear()
-        outputFrameBuffer.clear()
+        frameBuffer.clear(sourceUnavailable: true)
         updateBlurMasks()
         updateRenderer()
         let behavior = configurationStore.scene.monitorSwitchingBehavior
@@ -3731,15 +3832,36 @@ final class AppModel: ObservableObject {
             monitorSwitchStatus = "Selected display disconnected; switching to an available display."
             Task { await switchCaptureDisplay(to: fallback) }
         } else {
-            monitorSwitchStatus = "Selected display disconnected. Output is hidden until a display is selected again."
+            disconnectedDisplayID = sourceDisplayID
+            monitorSwitchStatus = "Selected display disconnected. Waiting for it to reconnect."
             errorMessage = monitorSwitchStatus
             status = .failed
+            hasActiveStream = false
+            renderEngine.setCaptureActive(false)
+            isDisplayCaptureSource = false
+            let generation = captureSourceGeneration
             Task {
                 try? await withCaptureOperation {
-                    try await captureController.stop(hideOutput: true)
+                    guard self.captureSourceGeneration == generation, self.disconnectedDisplayID == sourceDisplayID else { return }
+                    try await captureController.stop(hideOutput: true, preservesSourcePlaceholder: true)
                 }
             }
-            isDisplayCaptureSource = false
+        }
+    }
+
+    private func restoreDisconnectedDisplay(_ id: CGDirectDisplayID, generation: UInt64) async {
+        do {
+            let content = try await WindowCatalogRequest.load(
+                timeoutNanoseconds: 5_000_000_000, onScreenWindowsOnly: false
+            )
+            guard !isShuttingDown, !isSystemSleeping, captureSourceGeneration == generation,
+                  disconnectedDisplayID == id, let display = content.displays.first(where: { $0.displayID == id }) else { return }
+            disconnectedDisplayID = nil
+            await received(filter: SCContentFilter(display: display, excludingWindows: []),
+                           isRecoveryAttempt: true, expectedSourceGeneration: generation)
+        } catch {
+            guard captureSourceGeneration == generation, disconnectedDisplayID == id else { return }
+            errorMessage = "Could not reconnect the display: \(error.localizedDescription)"
         }
     }
 
@@ -4859,6 +4981,10 @@ private final class GlobalHotkeyManager {
         for shortcut in shortcuts {
             guard shortcut.isEnabled else {
                 statuses[shortcut.action] = .disabled
+                continue
+            }
+            guard GlobalShortcut.canRegister(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) else {
+                statuses[shortcut.action] = .unavailable
                 continue
             }
             let signature = "\(shortcut.keyCode):\(shortcut.modifiers)"

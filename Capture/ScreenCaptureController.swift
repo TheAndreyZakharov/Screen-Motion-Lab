@@ -54,6 +54,7 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
     private struct CompositeDisplay {
         let frame: CGRect
         var pixelBuffer: CVPixelBuffer?
+        var unavailable = false
     }
     private var additionalDisplayStreams: [SCStream] = []
     private var activeAdditionalStreamIdentifiers: Set<ObjectIdentifier> = []
@@ -89,7 +90,8 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
         microphoneDeviceID: String? = nil,
         showsCursor: Bool = true,
         outputColorSpace: OutputColorSpace = .sRGB,
-        capturesAllDisplays: Bool = false
+        capturesAllDisplays: Bool = false,
+        preservesSourcePlaceholder: Bool = false
     ) async throws -> SCShareableContent {
         if let stream {
             self.stream = nil
@@ -157,7 +159,7 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
             }
             stream = newStream
             activateStream(newStream)
-            frameBuffer.clear()
+            frameBuffer.clear(preserveUnavailable: preservesSourcePlaceholder)
             metricWindowStart = CACurrentMediaTime()
             metricFrameCount = 0
             lastReportedSize = .zero
@@ -174,7 +176,7 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
             sourceDisplay = nil
             activeWindowID = nil
             outputQueue.sync {}
-            frameBuffer.clear()
+            frameBuffer.clear(preserveUnavailable: preservesSourcePlaceholder)
             try? await newStream.stopCapture()
             throw error
         }
@@ -189,11 +191,11 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
         return shareableContent
     }
 
-    func stop(hideOutput: Bool = true) async throws {
+    func stop(hideOutput: Bool = true, preservesSourcePlaceholder: Bool = false) async throws {
         guard let stream else {
             outputQueue.sync {}
             await stopAdditionalDisplayStreams()
-            if hideOutput { frameBuffer.clear() }
+            if hideOutput { frameBuffer.clear(preserveUnavailable: preservesSourcePlaceholder) }
             return
         }
         self.stream = nil
@@ -204,7 +206,7 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
         activeWindowID = nil
         outputQueue.sync {}
         await stopAdditionalDisplayStreams()
-        if hideOutput { frameBuffer.clear() }
+        if hideOutput { frameBuffer.clear(preserveUnavailable: preservesSourcePlaceholder) }
         try await stream.stopCapture()
         onStateChange?(.stopped, currentStreamGeneration)
     }
@@ -465,12 +467,31 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
             if isPrimary { onAudioSample?(outputType, sampleBuffer) }
             return
         }
-        guard outputType == .screen,
-              let pixelBuffer = sampleBuffer.imageBuffer,
+        guard outputType == .screen else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+            as? [[SCStreamFrameInfo: Any]],
+           let rawStatus = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: rawStatus),
+           status == .blank || status == .suspended || status == .stopped {
+            guard let primaryStream = self.stream, canPublishScreenFrames(from: primaryStream) else { return }
+            if var display = compositeDisplays[ObjectIdentifier(stream)] {
+                if !display.unavailable {
+                    display.pixelBuffer = nil
+                    display.unavailable = true
+                    compositeDisplays[ObjectIdentifier(stream)] = display
+                    publishCompositeFrame(presentationTime: CMClockGetTime(CMClockGetHostTimeClock()), force: true)
+                }
+            } else if isPrimary {
+                frameBuffer.clear(sourceUnavailable: true)
+            }
+            return
+        }
+        guard let pixelBuffer = sampleBuffer.imageBuffer,
               let metadata = frameMetadata(for: sampleBuffer) else { return }
 
         if var compositeDisplay = compositeDisplays[ObjectIdentifier(stream)] {
             compositeDisplay.pixelBuffer = pixelBuffer
+            compositeDisplay.unavailable = false
             compositeDisplays[ObjectIdentifier(stream)] = compositeDisplay
             guard let primaryStream = self.stream,
                   canPublishScreenFrames(from: primaryStream) else { return }
@@ -507,12 +528,12 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
         }
     }
 
-    private func publishCompositeFrame(presentationTime: CMTime) {
+    private func publishCompositeFrame(presentationTime: CMTime, force: Bool = false) {
         guard !compositeDisplays.isEmpty,
               !compositeFrame.isNull,
-              compositeDisplays.values.allSatisfy({ $0.pixelBuffer != nil }) else { return }
+              compositeDisplays.values.allSatisfy({ $0.pixelBuffer != nil || $0.unavailable }) else { return }
         let now = CACurrentMediaTime()
-        guard now - lastCompositePublication >= 1.0 / Double(max(framesPerSecond, 1)) else { return }
+        guard force || now - lastCompositePublication >= 1.0 / Double(max(framesPerSecond, 1)) else { return }
         lastCompositePublication = now
 
         let canvasScale = min(
@@ -547,14 +568,23 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
         let canvasBounds = CGRect(origin: .zero, size: targetSize)
         var canvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0))
             .cropped(to: canvasBounds)
+        var unavailableDisplays: [SIMD4<Float>] = []
         for display in compositeDisplays.values.sorted(by: { $0.frame.minX < $1.frame.minX }) {
-            guard let source = display.pixelBuffer else { return }
             let destination = CGRect(
                 x: (display.frame.minX - compositeFrame.minX) * canvasScale,
                 y: (compositeFrame.maxY - display.frame.maxY) * canvasScale,
                 width: display.frame.width * canvasScale,
                 height: display.frame.height * canvasScale
             )
+            guard let source = display.pixelBuffer else {
+                unavailableDisplays.append(SIMD4(
+                    Float(destination.minX / targetSize.width),
+                    Float(1 - destination.maxY / targetSize.height),
+                    Float(destination.width / targetSize.width),
+                    Float(destination.height / targetSize.height)
+                ))
+                continue
+            }
             let image = CIImage(cvPixelBuffer: source)
                 .transformed(by: CGAffineTransform(
                     scaleX: destination.width / CGFloat(CVPixelBufferGetWidth(source)),
@@ -564,7 +594,11 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
             canvas = image.composited(over: canvas)
         }
         compositeContext.render(canvas, to: outputBuffer, bounds: canvasBounds, colorSpace: nil)
-        frameBuffer.publish(outputBuffer, presentationTime: presentationTime)
+        let metadata = unavailableDisplays.isEmpty ? nil : CapturedFrameMetadata(
+            contentRect: canvasBounds, contentScale: 1, scaleFactor: 1, screenRect: nil,
+            unavailableDisplays: unavailableDisplays
+        )
+        frameBuffer.publish(outputBuffer, presentationTime: presentationTime, metadata: metadata)
         reportFrameSizeAndRate(outputBuffer)
     }
 
@@ -574,11 +608,19 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
             let nsError = error as NSError
             outputQueue.async { [weak self] in
                 guard let self, self.isActiveAdditionalStream(stream) else { return }
-                self.frameBuffer.clear()
-                self.onStateChange?(
-                    .failed("A display stopped capturing: \(error.localizedDescription)", domain: nsError.domain, code: nsError.code),
-                    failedGeneration
-                )
+                if let primary = self.stream, self.canPublishScreenFrames(from: primary),
+                   var display = self.compositeDisplays[ObjectIdentifier(stream)] {
+                    display.pixelBuffer = nil
+                    display.unavailable = true
+                    self.compositeDisplays[ObjectIdentifier(stream)] = display
+                    self.publishCompositeFrame(presentationTime: CMClockGetTime(CMClockGetHostTimeClock()), force: true)
+                } else {
+                    self.frameBuffer.clear(sourceUnavailable: true)
+                    self.onStateChange?(
+                        .failed("A display stopped capturing: \(error.localizedDescription)", domain: nsError.domain, code: nsError.code),
+                        failedGeneration
+                    )
+                }
             }
             return
         }
@@ -588,7 +630,7 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
         let nsError = error as NSError
         outputQueue.async { [weak self] in
             guard let self, self.isInactiveStream(at: failedGeneration) else { return }
-            self.frameBuffer.clear()
+            self.frameBuffer.clear(sourceUnavailable: true)
             self.onStateChange?(
                 .failed(error.localizedDescription, domain: nsError.domain, code: nsError.code),
                 failedGeneration
