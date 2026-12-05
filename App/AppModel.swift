@@ -1136,7 +1136,14 @@ final class AppModel: ObservableObject {
                     guard let self, !self.isShuttingDown else { return }
                     let previous = self.lastAppliedCaptureSettings
                     self.lastAppliedCaptureSettings = scene
-                    self.liveOverlaySources.configure(scene: scene)
+                    if previous.webcam.enabled != scene.webcam.enabled
+                        || previous.webcam.deviceID != scene.webcam.deviceID
+                        || previous.webcamOnly != scene.webcamOnly
+                        || previous.webOverlays != scene.webOverlays
+                        || previous.outputWidth != scene.outputWidth
+                        || previous.outputHeight != scene.outputHeight {
+                        self.liveOverlaySources.configure(scene: scene)
+                    }
                     if previous.selectedWindowID != scene.selectedWindowID,
                        scene.selectedWindowID != nil,
                        self.errorMessage == Self.sceneWindowAmbiguityMessage {
@@ -2471,9 +2478,6 @@ final class AppModel: ObservableObject {
         if !active && !privacyProtectionAvailable {
             errorMessage = "The privacy shield can only be released after every protected source is available."
             return
-        }
-        if active {
-            outputFrameBuffer.clear()
         }
         isEmergencyPrivacyShieldActive = active
         renderEngine.setEmergencyPrivacyShield(active)

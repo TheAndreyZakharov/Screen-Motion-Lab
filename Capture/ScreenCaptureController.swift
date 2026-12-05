@@ -61,9 +61,11 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
     private var compositeDisplays: [ObjectIdentifier: CompositeDisplay] = [:]
     private var compositeFrame = CGRect.zero
     private var compositePool: CVPixelBufferPool?
+    private let compositeAllocationAttributes = [kCVPixelBufferPoolAllocationThresholdKey as String: 6] as CFDictionary
     private var compositeSize = CGSize.zero
     private var lastCompositePublication: CFTimeInterval = 0
     private lazy var compositeContext = CIContext(options: [
+        .cacheIntermediates: false,
         .workingColorSpace: NSNull(),
         .outputColorSpace: NSNull()
     ])
@@ -537,7 +539,9 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate 
         }
         guard let compositePool else { return }
         var outputBuffer: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, compositePool, &outputBuffer) == kCVReturnSuccess,
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+            kCFAllocatorDefault, compositePool, compositeAllocationAttributes, &outputBuffer
+        ) == kCVReturnSuccess,
               let outputBuffer else { return }
 
         let canvasBounds = CGRect(origin: .zero, size: targetSize)

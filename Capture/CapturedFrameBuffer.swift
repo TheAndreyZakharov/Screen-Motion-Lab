@@ -108,9 +108,14 @@ final class CapturedFrameBuffer {
     func publish(
         _ pixelBuffer: CVPixelBuffer,
         presentationTime: CMTime = .invalid,
-        metadata: CapturedFrameMetadata? = nil
+        metadata: CapturedFrameMetadata? = nil,
+        ifEpoch expectedEpoch: UInt64? = nil
     ) {
         lock.lock()
+        if let expectedEpoch, storedEpoch != expectedEpoch {
+            lock.unlock()
+            return
+        }
         let availabilityChanged = storedPixelBuffer == nil
         storedPixelBuffer = pixelBuffer
         storedPresentationTime = presentationTime

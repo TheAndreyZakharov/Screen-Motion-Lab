@@ -135,6 +135,18 @@ struct WebOverlayConfiguration: Codable, Equatable, Identifiable {
     var positionXPreference: Float?
     var positionYPreference: Float?
 
+    var sourceURL: URL? {
+        guard let url = URL(string: self.url.trimmingCharacters(in: .whitespacesAndNewlines)),
+              Self.isAllowedSourceURL(url) else { return nil }
+        return url
+    }
+
+    static func isAllowedSourceURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty, url.user == nil, url.password == nil else { return false }
+        let scheme = url.scheme?.lowercased()
+        return scheme == "https" || (scheme == "http" && (host == "localhost" || host == "127.0.0.1"))
+    }
+
     var frameRect: CGRect {
         let size = CGSize(width: CGFloat(width), height: CGFloat(height))
         let anchorPoint = anchor.normalizedPoint
@@ -1081,11 +1093,13 @@ struct SceneConfiguration: Codable, Equatable {
         }
         outputWidth = min(max(outputWidth, 640), 7680)
         outputHeight = min(max(outputHeight, 360), 4320)
+        let requestedOutputRate = min(max(outputFramesPerSecond, 24), 120)
         outputFramesPerSecond = [24, 25, 30, 50, 60, 120].min {
-            abs($0 - outputFramesPerSecond) < abs($1 - outputFramesPerSecond)
+            abs($0 - requestedOutputRate) < abs($1 - requestedOutputRate)
         } ?? 60
+        let requestedPreviewRate = min(max(previewFrameRate, 15), 120)
         previewFrameRate = [15, 24, 30, 60, 120].min {
-            abs($0 - previewFrameRate) < abs($1 - previewFrameRate)
+            abs($0 - requestedPreviewRate) < abs($1 - requestedPreviewRate)
         } ?? 60
         outputColorSpace = activeOutputColorSpace.rawValue
         if activeOutputColorSpace.isHDR { outputCodec = .hevc }

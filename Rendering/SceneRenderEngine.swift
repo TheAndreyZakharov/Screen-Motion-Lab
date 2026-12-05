@@ -650,6 +650,7 @@ final class SceneRenderEngine {
     ) -> Bool {
         guard let commandQueue, let textureCache else { return false }
         guard renderingError(for: parameters.scene) == nil else { return false }
+        let outputEpoch = outputFrames.latest.epoch
         let overlaySnapshot = liveOverlaySources?.snapshot()
         let source = parameters.scene.webcamOnly ? (overlaySnapshot?.camera ?? source) : source
         lock.lock()
@@ -983,15 +984,17 @@ final class SceneRenderEngine {
         }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
-        let liveOverlayLifetimes = encodeLiveOverlays(
-            on: commandBuffer,
-            destination: outputTexture,
-            scene: parameters.scene,
-            snapshot: overlaySnapshot,
-            textureCache: textureCache,
-            contentAspect: sourceAspect * CGFloat((parameters.foregroundWindowRect?.metalValue.z ?? 1) / max(parameters.foregroundWindowRect?.metalValue.w ?? 1, 0.001)),
-            activeWindowWidth: parameters.activeWindowRect.map { CGFloat($0.width) * min(1, sourceAspect / (CGFloat(width) / CGFloat(height))) * CGFloat(cameraPose.zoom) }
-        )
+        let liveOverlayLifetimes = parameters.privacyProtectionAvailable && !parameters.emergencyPrivacyShieldActive
+            ? encodeLiveOverlays(
+                on: commandBuffer,
+                destination: outputTexture,
+                scene: parameters.scene,
+                snapshot: overlaySnapshot,
+                textureCache: textureCache,
+                contentAspect: sourceAspect * CGFloat((parameters.foregroundWindowRect?.metalValue.z ?? 1) / max(parameters.foregroundWindowRect?.metalValue.w ?? 1, 0.001)),
+                activeWindowWidth: parameters.activeWindowRect.map { CGFloat($0.width) * min(1, sourceAspect / (CGFloat(width) / CGFloat(height))) * CGFloat(cameraPose.zoom) }
+            )
+            : []
         let syphonConversionRequired = outputColorSpace.requiresWideGamut && syphonOutput?.hasClients == true
         let toneMappedSyphonTexture: MTLTexture?
         if syphonConversionRequired {
@@ -1035,7 +1038,7 @@ final class SceneRenderEngine {
             if buffer.status == .completed,
                configurationIsCurrent,
                sourceIsCurrent {
-                outputFrameStore.publish(destination, presentationTime: presentationTime)
+                outputFrameStore.publish(destination, presentationTime: presentationTime, ifEpoch: outputEpoch)
                 if syphonConversionRequired,
                    toneMappedTextureLifetime == nil,
                    self.syphonOutput?.hasClients == true {

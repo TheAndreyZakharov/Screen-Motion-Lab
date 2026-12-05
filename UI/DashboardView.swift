@@ -2292,9 +2292,7 @@ struct DashboardView: View {
                         TextField("https://…", text: webOverlayBinding(overlay, \.url))
                             .textFieldStyle(.roundedBorder)
                             .textContentType(.URL)
-                        if !overlay.url.isEmpty && !overlay.url.hasPrefix("https://")
-                            && !overlay.url.hasPrefix("http://localhost")
-                            && !overlay.url.hasPrefix("http://127.0.0.1") {
+                        if !overlay.url.isEmpty && overlay.sourceURL == nil {
                             Text("Use an HTTPS link or a local HTTP address.")
                                 .font(.system(size: 11)).foregroundStyle(Color.labOrange)
                         }
