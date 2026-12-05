@@ -22,6 +22,9 @@ private enum LabSection: String, CaseIterable {
     case diagnostics = "Diagnostics"
     case general = "General"
 
+    static let workspace: [Self] = [.dashboard, .checks, .output, .audio, .webcam, .integrations]
+    static let advanced: [Self] = [.scene, .camera, .appearance, .privacy, .hotkeys, .screenDeck, .performance, .diagnostics, .general]
+
     var symbol: String {
         switch self {
         case .dashboard: "square.grid.2x2.fill"
@@ -163,6 +166,10 @@ private struct WindowSelectionControl: View {
 }
 
 struct DashboardView: View {
+    private static let minimumWidth: CGFloat = 540
+    private static let sidebarWidth: CGFloat = 218
+    private static let sidebarBreakpoint: CGFloat = 860
+
     private static let hardwareSummary: String = {
         var chip = "Apple Silicon"
         var length = 0
@@ -216,38 +223,44 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if sidebarCollapsed {
-                sidebarHeader
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 9)
-                    .background(Color.labSidebar)
-                Divider()
-            }
-            HStack(spacing: 0) {
-                if !sidebarCollapsed {
-                    sidebar
-                    Rectangle().fill(Color.labSeparator).frame(width: 1)
+        GeometryReader { geometry in
+            let narrowWindow = geometry.size.width < Self.sidebarBreakpoint
+            let showsSidebar = !narrowWindow && !sidebarCollapsed
+            let contentWidth = geometry.size.width - (showsSidebar ? Self.sidebarWidth + 1 : 0)
+
+            VStack(spacing: 0) {
+                if !showsSidebar {
+                    sidebarHeader(inSidebar: false, narrowWindow: narrowWindow)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .background(Color.labSidebar)
+                    Divider()
                 }
-                dashboard
-            }
-            if sidebarCollapsed {
-                Divider()
-                sidebarStatus
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.labSidebar)
+                HStack(spacing: 0) {
+                    if showsSidebar {
+                        sidebar
+                        Rectangle().fill(Color.labSeparator).frame(width: 1)
+                    }
+                    dashboard(compact: contentWidth < 740)
+                }
+                if !showsSidebar {
+                    Divider()
+                    sidebarStatus(inSidebar: false)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.labSidebar)
+                }
             }
         }
-        .frame(minWidth: 1080, minHeight: 440)
+        .frame(minWidth: Self.minimumWidth, minHeight: 440)
         .background(Color.labBackground)
         .sheet(isPresented: Binding(
             get: { model.manualSourcePickerPresented },
             set: { if !$0 { model.dismissManualSourcePicker() } }
         )) {
             ManualCaptureSourcePicker(model: model)
-                .frame(minWidth: 560, minHeight: 500)
+                .frame(minWidth: 500, minHeight: 400)
         }
         .task {
             await model.refreshAvailableWindows()
@@ -261,8 +274,7 @@ struct DashboardView: View {
             }
         }
         .onChange(of: selection) { _, newValue in
-            if newValue != .dashboard && newValue != .output && newValue != .audio
-                && newValue != .webcam && newValue != .integrations && newValue != .checks {
+            if LabSection.advanced.contains(newValue) {
                 advancedNavigationExpanded = true
             }
         }
@@ -324,7 +336,7 @@ struct DashboardView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sidebarHeader
+            sidebarHeader(inSidebar: true)
                 .padding(.horizontal, 13)
                 .padding(.top, 14)
                 .fixedSize(horizontal: false, vertical: true)
@@ -341,16 +353,16 @@ struct DashboardView: View {
                 .frame(maxHeight: .infinity)
             }
 
-            sidebarStatus
+            sidebarStatus(inSidebar: true)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 218)
+        .frame(width: Self.sidebarWidth)
         .background(Color.labSidebar)
     }
 
-    private var sidebarHeader: some View {
+    private func sidebarHeader(inSidebar: Bool, narrowWindow: Bool = false) -> some View {
         HStack(spacing: 9) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10)
@@ -375,23 +387,55 @@ struct DashboardView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Screen Motion Lab")
 
-            if !sidebarCollapsed { Spacer(minLength: 0) }
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { sidebarCollapsed.toggle() }
-            } label: {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
-                    .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 7))
-                    .contentShape(Rectangle())
+            if narrowWindow {
+                Spacer(minLength: 0)
+                compactNavigation
+            } else {
+                if inSidebar { Spacer(minLength: 0) }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { sidebarCollapsed.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
+                .accessibilityLabel(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
+                if !inSidebar { Spacer(minLength: 0) }
             }
-            .buttonStyle(.plain)
-            .help(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
-            .accessibilityLabel(sidebarCollapsed ? "Show sidebar" : "Hide sidebar")
-            if sidebarCollapsed { Spacer(minLength: 0) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var compactNavigation: some View {
+        Menu {
+            Section("Workspace") {
+                ForEach(LabSection.workspace, id: \.self) { section in
+                    navigationItem(section)
+                }
+            }
+            Section("Advanced settings") {
+                ForEach(LabSection.advanced, id: \.self) { section in
+                    navigationItem(section)
+                }
+            }
+        } label: {
+            Label(selection.rawValue, systemImage: selection.symbol)
+        }
+        .menuStyle(.borderedButton)
+        .help("Switch workspace sections")
+    }
+
+    private func navigationItem(_ section: LabSection) -> some View {
+        Button {
+            selection = section
+        } label: {
+            Label(section.rawValue, systemImage: section == selection ? "checkmark" : section.symbol)
+        }
     }
 
     private var sidebarNavigation: some View {
@@ -403,12 +447,9 @@ struct DashboardView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 5)
 
-            sectionButton(.dashboard)
-            sectionButton(.checks)
-            sectionButton(.output)
-            sectionButton(.audio)
-            sectionButton(.webcam)
-            sectionButton(.integrations)
+            ForEach(LabSection.workspace, id: \.self) { section in
+                sectionButton(section)
+            }
 
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
@@ -436,17 +477,7 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             if advancedNavigationExpanded {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach([
-                        LabSection.scene,
-                        .camera,
-                        .appearance,
-                        .privacy,
-                        .hotkeys,
-                        .screenDeck,
-                        .performance,
-                        .diagnostics,
-                        .general
-                    ], id: \.self) { section in
+                    ForEach(LabSection.advanced, id: \.self) { section in
                         sectionButton(section, isNested: true)
                     }
                 }
@@ -456,12 +487,12 @@ struct DashboardView: View {
         }
     }
 
-    private var sidebarStatus: some View {
+    private func sidebarStatus(inSidebar: Bool) -> some View {
         HStack(spacing: 8) {
             Circle()
                 .fill(model.isCapturing ? Color.labGreen : Color.labMuted)
                 .frame(width: 7, height: 7)
-            if sidebarCollapsed {
+            if !inSidebar {
                 Text(Self.hardwareSummary)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
@@ -480,8 +511,8 @@ struct DashboardView: View {
                 Spacer(minLength: 0)
             }
         }
-        .padding(.horizontal, sidebarCollapsed ? 9 : 12)
-        .padding(.vertical, sidebarCollapsed ? 4 : 10)
+        .padding(.horizontal, inSidebar ? 12 : 9)
+        .padding(.vertical, inSidebar ? 10 : 4)
         .background(Color.labControlSurface, in: RoundedRectangle(cornerRadius: 9))
         .help("Chip and installed memory")
         .accessibilityElement(children: .combine)
@@ -509,20 +540,20 @@ struct DashboardView: View {
         .id(section)
     }
 
-    private var dashboard: some View {
+    private func dashboard(compact: Bool) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 header
                 if selection == .dashboard {
-                    quickCaptureControls
+                    quickCaptureControls(compact: compact)
                     liveOutput
                     metrics
                     sourceCard
                 } else {
-                    sectionSummary(selection)
+                    sectionSummary(selection, compact: compact)
                 }
             }
-            .padding(.horizontal, 34)
+            .padding(.horizontal, compact ? 16 : 34)
             .padding(.top, 28)
             .padding(.bottom, 32)
             .frame(maxWidth: 1180, alignment: .leading)
@@ -802,50 +833,53 @@ struct DashboardView: View {
                 .disabled(!model.isCapturing)
             }
 
-            ZStack {
-                Color.black
-                MetalPreviewView(
-                    frameBuffer: model.outputFrameBuffer,
-                    colorSpace: configuration.scene.activeOutputColorSpace,
-                    maximumFrameRate: configuration.scene.previewFrameRate,
-                    quality: configuration.scene.previewQuality
+            Color.black
+                .aspectRatio(
+                    CGFloat(configuration.scene.outputWidth) / CGFloat(max(configuration.scene.outputHeight, 1)),
+                    contentMode: .fit
                 )
+                .overlay {
+                    ZStack {
+                        MetalPreviewView(
+                            frameBuffer: model.outputFrameBuffer,
+                            colorSpace: configuration.scene.activeOutputColorSpace,
+                            maximumFrameRate: configuration.scene.previewFrameRate,
+                            quality: configuration.scene.previewQuality
+                        )
 
-                if !model.hasFrame {
-                    VStack(spacing: 13) {
-                        ZStack {
-                            Circle().fill(Color.white.opacity(0.06)).frame(width: 58, height: 58)
-                            Image(systemName: model.isCapturing ? "viewfinder" : "rectangle.dashed.badge.record")
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.78))
-                        }
-                        VStack(spacing: 5) {
-                            Text(model.isCapturing ? "Waiting for the first frame" : "Your live output appears here")
-                                .font(.system(size: 14, weight: .semibold))
-                            Text("Choose a display or a window to preview the composition.")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        if !model.isCapturing {
-                            Button("Choose source") { model.chooseSource() }
-                                .buttonStyle(.borderedProminent)
-                                .tint(Color.labBlue)
-                                .padding(.top, 3)
+                        if !model.hasFrame {
+                            VStack(spacing: 13) {
+                                ZStack {
+                                    Circle().fill(Color.white.opacity(0.06)).frame(width: 58, height: 58)
+                                    Image(systemName: model.isCapturing ? "viewfinder" : "rectangle.dashed.badge.record")
+                                        .font(.system(size: 22, weight: .medium))
+                                        .foregroundStyle(Color.white.opacity(0.78))
+                                }
+                                VStack(spacing: 5) {
+                                    Text(model.isCapturing ? "Waiting for the first frame" : "Your live output appears here")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Text("Choose a display or a window to preview the composition.")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !model.isCapturing {
+                                    Button("Choose source") { model.chooseSource() }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(Color.labBlue)
+                                        .padding(.top, 3)
+                                }
+                            }
+                            .padding(12)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.black)
                         }
                     }
-                    .padding(24)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.black)
                 }
-            }
-            .aspectRatio(
-                CGFloat(configuration.scene.outputWidth) / CGFloat(max(configuration.scene.outputHeight, 1)),
-                contentMode: .fit
-            )
-            .overlay {
-                Rectangle().stroke(Color.labSeparator, lineWidth: 1)
-            }
+                .clipped()
+                .overlay {
+                    Rectangle().strokeBorder(Color.labSeparator, lineWidth: 1)
+                }
 
             if let error = model.errorMessage {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -914,9 +948,9 @@ struct DashboardView: View {
         }
     }
 
-    private var quickCaptureControls: some View {
+    private func quickCaptureControls(compact: Bool) -> some View {
         SettingsCard(title: "What should the stream show?", subtitle: "Choose a simple mode. Smart follows the app window you switch to.") {
-            HStack(spacing: 10) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: compact ? 2 : 4), spacing: 10) {
                 ForEach(QuickCaptureMode.allCases) { mode in
                     Button {
                         setQuickCaptureMode(mode)
@@ -1139,7 +1173,7 @@ struct DashboardView: View {
         .overlay { RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.labSeparator, lineWidth: 1) }
     }
 
-    private func sectionSummary(_ section: LabSection) -> some View {
+    private func sectionSummary(_ section: LabSection, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
                 Image(systemName: section.symbol)
@@ -1162,7 +1196,7 @@ struct DashboardView: View {
             case .output:
                 outputControls
             case .audio:
-                audioControls
+                audioControls(compact: compact)
             case .webcam:
                 webcamControls
             case .integrations:
@@ -2084,15 +2118,22 @@ struct DashboardView: View {
         }
     }
 
-    private var audioControls: some View {
-        VStack(spacing: 14) {
+    private func audioControls(compact: Bool) -> some View {
+        let statusLayout = compact
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout())
+        let actionsLayout = compact
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 8))
+
+        return VStack(spacing: 14) {
             if !model.outputsSystemAudioToOBS {
                 Label("Turn on computer audio in Output to use the OBS audio controls.", systemImage: "speaker.slash")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
             SettingsCard(title: "Computer audio", subtitle: "System and application playback is mixed into a separate OBS audio input next to the Syphon video source.") {
-                HStack {
+                statusLayout {
                     Label(
                         obsSystemAudioBridge.isActive
                             ? (obsClient.isConnected ? "Managed OBS audio is ready" : "Local audio device is ready")
@@ -2101,22 +2142,28 @@ struct DashboardView: View {
                     )
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(obsSystemAudioBridge.isActive ? Color.labGreen : Color.secondary)
-                    Spacer()
-                    Button(obsSystemAudioBridge.isActive ? "Refresh audio" : "Start audio device") {
-                        Task { await model.configureSystemAudioForOBS() }
-                    }
-                    .buttonStyle(.bordered)
-                    if !obsSystemAudioBridge.isActive {
-                        Button("Restart after granting access") { model.restartApplicationToApplyPermission() }
+                    if !compact { Spacer(minLength: 8) }
+                    actionsLayout {
+                        HStack {
+                            Button(obsSystemAudioBridge.isActive ? "Refresh audio" : "Start audio device") {
+                                Task { await model.configureSystemAudioForOBS() }
+                            }
                             .buttonStyle(.bordered)
+                            if !obsSystemAudioBridge.isActive {
+                                Button("Restart after granting access") { model.restartApplicationToApplyPermission() }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                        HStack {
+                            Button(obsSystemAudioBridge.isMuted ? "Unmute app audio" : "Mute app audio",
+                                   systemImage: obsSystemAudioBridge.isMuted ? "speaker.slash" : "speaker.wave.2") {
+                                model.performShortcut(.toggleBroadcastSystemAudioMute)
+                            }
+                            .buttonStyle(.bordered)
+                            Button("Connection settings") { selection = .integrations }
+                                .buttonStyle(.bordered)
+                        }
                     }
-                    Button(obsSystemAudioBridge.isMuted ? "Unmute app audio" : "Mute app audio",
-                           systemImage: obsSystemAudioBridge.isMuted ? "speaker.slash" : "speaker.wave.2") {
-                        model.performShortcut(.toggleBroadcastSystemAudioMute)
-                    }
-                    .buttonStyle(.bordered)
-                    Button("Connection settings") { selection = .integrations }
-                        .buttonStyle(.bordered)
                 }
                 Text(obsSystemAudioBridge.status)
                     .font(.system(size: 11))
@@ -2245,7 +2292,7 @@ struct DashboardView: View {
         let layers = configuration.scene.additionalCameras
         let selectedLayer = layers.first { $0.id == selectedCameraLayerID }
         let selectedLayout = selectedLayer.map { cameraLayoutBinding($0.id) } ?? $configuration.scene.webcam
-        let outputAspect = CGFloat(configuration.scene.outputWidth) / CGFloat(configuration.scene.outputHeight)
+        let outputAspect = CGFloat(configuration.scene.outputWidth) / CGFloat(max(configuration.scene.outputHeight, 1))
         return VStack(spacing: 14) {
             SettingsCard(title: "Camera sources", subtitle: "Add local cameras, virtual cameras or separate regions of an app window.") {
                 HStack {
@@ -2476,7 +2523,7 @@ struct DashboardView: View {
             .clipped()
         }
         .aspectRatio(outputAspect, contentMode: .fit)
-        .frame(maxWidth: 550)
+        .frame(maxWidth: 550, alignment: .leading)
         .accessibilityLabel("Placement canvas for all camera layers")
     }
 
@@ -3004,7 +3051,7 @@ struct DashboardView: View {
                 LiveChecksView(model: model, configuration: configuration, audioBridge: obsSystemAudioBridge,
                                microphone: model.microphoneMonitor, replay: model.replayBuffer)
             }
-            HStack(spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 142), spacing: 12)], spacing: 12) {
                 MetricCard(title: "SYSTEM CPU", value: model.systemCPUPercent.map { "\(Int($0))%" } ?? "—", symbol: "cpu", accent: .labViolet)
                 MetricCard(title: "CAPTURE FPS", value: "\(model.frameRate)", symbol: "waveform.path", accent: .labBlue)
                 MetricCard(title: "OUTPUT FPS", value: "\(model.outputFrameRate)", symbol: "display", accent: .labGreen)
@@ -3260,9 +3307,7 @@ private struct WebOverlayLayoutEditor: View {
     let outputAspect: CGFloat
 
     var body: some View {
-        let aspect = max(outputAspect, 0.4)
-        let canvasWidth = min(640, 420 * aspect)
-        let canvasHeight = canvasWidth / aspect
+        let maximumWidth = min(640, 420 * outputAspect)
         GeometryReader { geometry in
             ZStack(alignment: .topLeading) {
                 Rectangle().fill(Color.labControlSurface)
@@ -3285,7 +3330,8 @@ private struct WebOverlayLayoutEditor: View {
             .overlay(Rectangle().stroke(Color.labSeparator, lineWidth: 1))
             .clipped()
         }
-        .frame(width: canvasWidth, height: canvasHeight)
+        .aspectRatio(outputAspect, contentMode: .fit)
+        .frame(maxWidth: maximumWidth, alignment: .leading)
         .accessibilityLabel("Fixed browser source zones on output canvas")
     }
 }
@@ -3432,6 +3478,8 @@ private struct CameraPlacementTile: View {
         let width = CGFloat(showsMinimum ? layout.minimumWidth : layout.maximumWidth)
         let size = layout.presentationSize(width: width, outputAspect: outputAspect, sourceAspect: sourceAspect)
         let rect = layout.placementRect(size: size)
+        let tileWidth = max(rect.width * canvasSize.width, 1)
+        let tileHeight = max(rect.height * canvasSize.height, 1)
         let shape = WebcamPlacementShape(shape: layout.shape)
         let crop = layout.sourceCrop(cameraAspect: sourceAspect)
         ZStack {
@@ -3448,10 +3496,11 @@ private struct CameraPlacementTile: View {
                 .clipShape(shape)
             }
             shape.stroke(color.opacity(isSelected ? 1 : 0.75), lineWidth: isSelected ? 3 : 1)
-            Text("\(number)").monospacedDigit().fontWeight(.semibold)
-                .padding(4).background(.black.opacity(0.7), in: Capsule()).foregroundStyle(.white)
+            Text("\(number)")
+                .font(.system(size: min(13, max(8, min(tileWidth, tileHeight) * 0.25)), weight: .semibold, design: .monospaced))
+                .padding(3).background(.black.opacity(0.7), in: Capsule()).foregroundStyle(.white)
         }
-        .frame(width: max(rect.width * canvasSize.width, 1), height: max(rect.height * canvasSize.height, 1))
+        .frame(width: tileWidth, height: tileHeight)
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("camera-placement"))
             .onChanged { value in
@@ -3482,8 +3531,8 @@ private struct WebcamCropEditor: View {
     }
 
     var body: some View {
+        let aspect = max(cameraAspect, 0.01)
         GeometryReader { geometry in
-            let aspect = max(cameraAspect, 0.01)
             let imageHeight = min(geometry.size.height, geometry.size.width / aspect)
             let imageWidth = imageHeight * aspect
             let left = CGFloat(webcam.cropLeft) * imageWidth
@@ -3544,7 +3593,9 @@ private struct WebcamCropEditor: View {
             .clipShape(Rectangle())
             .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
         }
-        .frame(height: 330)
+        .aspectRatio(aspect, contentMode: .fit)
+        .frame(maxWidth: 330 * aspect)
+        .frame(maxWidth: .infinity)
         .accessibilityLabel("Camera crop editor. Drag a white edge to resize or drag inside the frame to move the crop.")
     }
 

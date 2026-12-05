@@ -59,7 +59,7 @@ struct ScreenMotionLabApp: App {
                 .preferredColorScheme(interfaceColorScheme)
         }
         .defaultSize(width: 1260, height: 820)
-        .windowResizability(.contentSize)
+        .windowResizability(.contentMinSize)
 
         Window("Live Preview", id: "live-preview") {
             PreviewWindowView(model: model, configuration: model.configurationStore, applicationDelegate: applicationDelegate)

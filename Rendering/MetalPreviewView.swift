@@ -140,7 +140,9 @@ struct MetalPreviewView: NSViewRepresentable {
             }
         }
 
-        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            view.needsDisplay = true
+        }
 
         func draw(in view: MTKView) {
             let snapshot = frameBuffer.latest
