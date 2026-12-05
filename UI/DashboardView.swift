@@ -166,6 +166,7 @@ struct DashboardView: View {
     @Environment(\.openWindow) private var openWindow
     @AppStorage("screenMotionLab.advancedSettingsEnabled") private var advancedSettingsEnabled = false
     @AppStorage("screenMotionLab.interfaceAppearance") private var interfaceAppearanceRawValue = InterfaceAppearance.system.rawValue
+    @AppStorage(ScreenMotionLabApplicationDelegate.hidesDockIconOnCloseKey) private var hidesDockIconOnClose = false
     @State private var selection: LabSection = .dashboard
     @State private var advancedNavigationExpanded = false
     @State private var renameProfilePresented = false
@@ -1227,6 +1228,11 @@ struct DashboardView: View {
 
     private var generalPanel: some View {
         VStack(spacing: 14) {
+            SettingsCard(title: "Window behavior", subtitle: "Keep Screen Motion Lab running when you click the red close button.") {
+                Toggle("Hide Dock icon when closing the main window", isOn: $hidesDockIconOnClose)
+                Text("When off, the button minimizes the window to the Dock. When on, reopen the window from the Screen Motion Lab menu bar icon.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
             SettingsCard(title: "Launch at login", subtitle: "Register Screen Motion Lab as a macOS Login Item.") {
                 Toggle("Open Screen Motion Lab when I sign in", isOn: Binding(
                     get: { model.launchAtLoginRequested },

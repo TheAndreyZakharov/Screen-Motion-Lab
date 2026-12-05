@@ -32,6 +32,7 @@ struct ScreenMotionLabApp: App {
     var body: some Scene {
         WindowGroup("Screen Motion Lab", id: "dashboard") {
             DashboardView(model: model, configuration: model.configurationStore)
+                .background(DashboardCloseButton(applicationDelegate: applicationDelegate))
                 .onAppear { applicationDelegate.model = model }
                 .task {
                     if hasCompletedOnboarding {
@@ -61,13 +62,13 @@ struct ScreenMotionLabApp: App {
         .windowResizability(.contentSize)
 
         Window("Live Preview", id: "live-preview") {
-            PreviewWindowView(model: model, configuration: model.configurationStore)
+            PreviewWindowView(model: model, configuration: model.configurationStore, applicationDelegate: applicationDelegate)
                 .preferredColorScheme(interfaceColorScheme)
         }
         .defaultSize(width: 1120, height: 630)
 
         MenuBarExtra("Screen Motion Lab", systemImage: "viewfinder") {
-            MenuBarControls(model: model, configuration: model.configurationStore)
+            MenuBarControls(model: model, configuration: model.configurationStore, applicationDelegate: applicationDelegate)
                 .onAppear { applicationDelegate.model = model }
                 .preferredColorScheme(interfaceColorScheme)
         }
@@ -77,7 +78,10 @@ struct ScreenMotionLabApp: App {
 
 @MainActor
 final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate {
+    static let hidesDockIconOnCloseKey = "screenMotionLab.hidesDockIconOnClose"
     weak var model: AppModel?
+    weak var dashboardWindow: NSWindow?
+    private weak var hiddenDashboardWindow: NSWindow?
     private var restartRequested = false
     private var terminationReplyPending = false
 
@@ -91,6 +95,34 @@ final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate 
         guard !restartRequested else { return }
         restartRequested = true
         NSApp.terminate(nil)
+    }
+
+    func dismissDashboard(_ window: NSWindow) {
+        dashboardWindow = window
+        if UserDefaults.standard.bool(forKey: Self.hidesDockIconOnCloseKey),
+           NSApp.setActivationPolicy(.accessory) {
+            hiddenDashboardWindow = window
+            window.orderOut(nil)
+        } else {
+            window.miniaturize(nil)
+        }
+    }
+
+    func openDashboard(orOpenWindow openWindow: () -> Void) {
+        guard !terminationReplyPending, !showExistingDashboard() else { return }
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        openWindow()
+    }
+
+    private func showExistingDashboard() -> Bool {
+        guard !terminationReplyPending, let window = dashboardWindow,
+              window.isVisible || window.isMiniaturized || window === hiddenDashboardWindow else { return false }
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        hiddenDashboardWindow = nil
+        NSApp.activate()
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -107,7 +139,7 @@ final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate 
             return false
         }
         model?.recheckPrivacyPermissions()
-        return true
+        return !showExistingDashboard()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -159,6 +191,93 @@ final class ScreenMotionLabApplicationDelegate: NSObject, NSApplicationDelegate 
             "sml-relaunch", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundleURL.path
         ]
         try relauncher.run()
+    }
+}
+
+/// Overrides only the dashboard's red button, leaving window delegates and the quit flow intact.
+private struct DashboardCloseButton: NSViewRepresentable {
+    let applicationDelegate: ScreenMotionLabApplicationDelegate
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.applicationDelegate = applicationDelegate
+        return view
+    }
+
+    func updateNSView(_ view: ObserverView, context: Context) {
+        view.installCloseButton()
+    }
+
+    static func dismantleNSView(_ view: ObserverView, coordinator: ()) {
+        view.detachFromDashboard()
+    }
+
+    final class ObserverView: NSView {
+        weak var applicationDelegate: ScreenMotionLabApplicationDelegate?
+        private weak var button: NSButton?
+        private weak var originalTarget: AnyObject?
+        private var originalAction: Selector?
+        private var waitingForFullScreenExit = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            detachFromDashboard()
+            installCloseButton()
+        }
+
+        func installCloseButton() {
+            guard let window, let button = window.standardWindowButton(.closeButton) else { return }
+            guard button.target !== self || button.action != #selector(dismissDashboard(_:)) else { return }
+            if let previous = self.button, previous !== button { restoreCloseButton() }
+            applicationDelegate?.dashboardWindow = window
+            self.button = button
+            originalTarget = button.target
+            originalAction = button.action
+            button.target = self
+            button.action = #selector(dismissDashboard(_:))
+        }
+
+        func detachFromDashboard() {
+            stopWaitingForFullScreenExit()
+            restoreCloseButton()
+        }
+
+        private func restoreCloseButton() {
+            if let button, button.target === self, button.action == #selector(dismissDashboard(_:)) {
+                button.target = originalTarget
+                button.action = originalAction
+            }
+            button = nil
+        }
+
+        @objc private func dismissDashboard(_ sender: NSButton) {
+            guard let window else { return }
+            guard let applicationDelegate else {
+                if let originalAction { NSApp.sendAction(originalAction, to: originalTarget, from: sender) }
+                return
+            }
+            guard !waitingForFullScreenExit else { return }
+            if window.styleMask.contains(.fullScreen) {
+                waitingForFullScreenExit = true
+                NotificationCenter.default.addObserver(self, selector: #selector(finishedFullScreenExit(_:)),
+                    name: NSWindow.didExitFullScreenNotification, object: window)
+                window.toggleFullScreen(nil)
+                return
+            }
+            applicationDelegate.dismissDashboard(window)
+        }
+
+        @objc private func finishedFullScreenExit(_ notification: Notification) {
+            stopWaitingForFullScreenExit()
+            guard let window, notification.object as? NSWindow === window else { return }
+            applicationDelegate?.dismissDashboard(window)
+        }
+
+        private func stopWaitingForFullScreenExit() {
+            guard waitingForFullScreenExit else { return }
+            waitingForFullScreenExit = false
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: nil)
+        }
     }
 }
 
@@ -294,6 +413,7 @@ private struct FirstRunWizard: View {
 private struct MenuBarControls: View {
     @ObservedObject var model: AppModel
     @ObservedObject var configuration: ConfigurationStore
+    let applicationDelegate: ScreenMotionLabApplicationDelegate
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
 
@@ -405,9 +525,9 @@ private struct MenuBarControls: View {
             }
 
             Button {
-                openWindow(id: "dashboard")
+                applicationDelegate.openDashboard { openWindow(id: "dashboard") }
             } label: {
-                Label("Open Settings", systemImage: "slider.horizontal.3")
+                Label("Open Screen Motion Lab", systemImage: "slider.horizontal.3")
             }
 
             Button {

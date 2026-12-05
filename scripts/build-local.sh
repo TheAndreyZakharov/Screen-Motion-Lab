@@ -13,8 +13,11 @@ LOCAL_BUNDLE_ID=com.screenmotionlab.app
 # would reactivate the old process, whose capture permissions belong to the old
 # code signature, instead of starting the newly built app.
 /usr/bin/swift "$PROJECT_ROOT/scripts/stop-running-local-app.swift" "$LOCAL_APP_PATH" "$DEBUG_APP_PATH"
-if [[ -d "$DEBUG_APP_PATH" ]]; then
-    "$LSREGISTER" -u "$DEBUG_APP_PATH"
+# Older builds used the real identifier for the intermediate app.
+if [[ -f "$DEBUG_APP_PATH/Contents/Info.plist" ]] &&
+   [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEBUG_APP_PATH/Contents/Info.plist")" == "$LOCAL_BUNDLE_ID" ]]; then
+    # The intermediate copy may already be unregistered.
+    "$LSREGISTER" -u "$DEBUG_APP_PATH" || true
 fi
 
 xcodebuild \
@@ -81,7 +84,6 @@ codesign --force --deep --sign - "$LOCAL_APP_PATH"
 codesign --verify --deep --strict "$LOCAL_APP_PATH"
 # Xcode may register its intermediate output. Only the packaged app uses the
 # normal bundle identifier and can be reopened by System Settings for it.
-"$LSREGISTER" -u "$DEBUG_APP_PATH"
 "$LSREGISTER" -f -R "$LOCAL_APP_PATH"
 ARCHIVE_NAME="ScreenMotionLab-macOS-arm64.zip"
 ARCHIVE_PATH="$LOCAL_OUTPUT_PATH/$ARCHIVE_NAME"

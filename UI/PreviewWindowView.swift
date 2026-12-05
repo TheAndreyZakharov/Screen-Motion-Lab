@@ -4,6 +4,7 @@ import SwiftUI
 struct PreviewWindowView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var configuration: ConfigurationStore
+    let applicationDelegate: ScreenMotionLabApplicationDelegate
     @Environment(\.openWindow) private var openWindow
     @AppStorage("screenMotionLab.preview.alwaysOnTop") private var alwaysOnTop = false
     @AppStorage("screenMotionLab.preview.showDiagnostics") private var showDiagnostics = false
@@ -48,7 +49,7 @@ struct PreviewWindowView: View {
                 .disabled(model.isEmergencyPrivacyShieldActive && !model.privacyProtectionAvailable)
                 .help(model.isEmergencyPrivacyShieldActive ? "Resume output" : "Hide output immediately")
                 Button {
-                    openWindow(id: "dashboard")
+                    applicationDelegate.openDashboard { openWindow(id: "dashboard") }
                 } label: {
                     Image(systemName: "slider.horizontal.3")
                 }
