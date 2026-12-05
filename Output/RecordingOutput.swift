@@ -23,7 +23,7 @@ enum RecordingState: Equatable {
     }
 }
 
-enum RecordingAudioSource: Equatable {
+enum RecordingAudioSource: Hashable {
     case system
     case microphone
 }
@@ -31,8 +31,17 @@ enum RecordingAudioSource: Equatable {
 // Mutable writer state is confined to `queue`; the callback is installed once during AppModel setup.
 final class RecordingOutput: @unchecked Sendable {
     private static let maximumPendingAudioSamples = 100
+    private struct AudioIngress {
+        let sessionID: UUID
+        let sources: Set<RecordingAudioSource>
+        var queuedSamples = 0
+        var overflowed = false
+    }
     private let frameBuffer: CapturedFrameBuffer
     private let queue = DispatchQueue(label: "com.screenmotionlab.recording", qos: .userInitiated)
+    private let audioIngressLock = NSLock()
+    private var audioIngress: AudioIngress?
+    private var audioSessionID: UUID?
     private var frameTimer: DispatchSourceTimer?
     private var blackPixelBuffer: CVPixelBuffer?
     private var outputFrameRate = 30
@@ -173,6 +182,14 @@ final class RecordingOutput: @unchecked Sendable {
             self.lastPresentationTime = .invalid
             self.pendingSystemAudioSamples.removeAll(keepingCapacity: true)
             self.pendingMicrophoneSamples.removeAll(keepingCapacity: true)
+            var sources: Set<RecordingAudioSource> = []
+            if systemAudioInput != nil { sources.insert(.system) }
+            if microphoneAudioInput != nil { sources.insert(.microphone) }
+            if !sources.isEmpty {
+                let sessionID = UUID()
+                audioSessionID = sessionID
+                audioIngressLock.withLock { audioIngress = AudioIngress(sessionID: sessionID, sources: sources) }
+            }
             setStatus(.preparing)
             startFrameTimer()
             setupCompleted = true
@@ -192,9 +209,10 @@ final class RecordingOutput: @unchecked Sendable {
                     return
                 }
                 self.stopContinuations.append(continuation)
+                self.audioIngressLock.withLock { self.audioIngress = nil }
                 self.frameTimer?.cancel()
                 self.frameTimer = nil
-                guard self.sessionStarted else {
+                guard self.sessionStarted, self.lastPresentationTime.isValid else {
                     writer.cancelWriting()
                     try? FileManager.default.removeItem(at: workingURL)
                     self.reset()
@@ -286,7 +304,6 @@ final class RecordingOutput: @unchecked Sendable {
         let timestamp = CMClockGetTime(CMClockGetHostTimeClock())
         guard timestamp.isValid, timestamp.isNumeric else { return }
         if !sessionStarted {
-            guard input.isReadyForMoreMediaData else { return }
             guard writer.startWriting() else {
                 fail(writer, fallback: RecordingError.startFailed)
                 return
@@ -315,11 +332,31 @@ final class RecordingOutput: @unchecked Sendable {
     }
 
     func appendAudio(_ sampleBuffer: CMSampleBuffer, source: RecordingAudioSource) {
+        let admission: (sessionID: UUID, overflow: Bool)? = audioIngressLock.withLock {
+            guard let ingress = audioIngress, ingress.sources.contains(source), !ingress.overflowed else { return nil }
+            if ingress.queuedSamples >= Self.maximumPendingAudioSamples * 2 {
+                audioIngress?.overflowed = true
+                return (ingress.sessionID, true)
+            }
+            audioIngress?.queuedSamples += 1
+            return (ingress.sessionID, false)
+        }
+        guard let admission else { return }
         queue.async { [weak self] in
-            guard let self,
-                  let writer = self.writer,
+            guard let self else { return }
+            defer {
+                if !admission.overflow {
+                    self.audioIngressLock.withLock {
+                        if self.audioIngress?.sessionID == admission.sessionID { self.audioIngress?.queuedSamples -= 1 }
+                    }
+                }
+            }
+            guard self.audioSessionID == admission.sessionID, let writer = self.writer,
                   self.status == .preparing || self.status == .recording else { return }
-            guard (source == .system ? self.systemAudioInput : self.microphoneAudioInput) != nil else { return }
+            if admission.overflow {
+                self.fail(writer, fallback: RecordingError.audioBackpressureExceeded)
+                return
+            }
             guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
             let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard timestamp.isValid, timestamp.isNumeric else { return }
@@ -401,7 +438,7 @@ final class RecordingOutput: @unchecked Sendable {
             }
             consumedCount += 1
         }
-        return Array(samples.dropFirst(consumedCount))
+        return consumedCount == 0 ? samples : Array(samples.dropFirst(consumedCount))
     }
 
     private func fail(_ writer: AVAssetWriter, fallback: Error) {
@@ -484,6 +521,8 @@ final class RecordingOutput: @unchecked Sendable {
     }
 
     private func reset(keepFailure: Bool = false) {
+        audioIngressLock.withLock { audioIngress = nil }
+        audioSessionID = nil
         frameTimer?.cancel()
         frameTimer = nil
         writer = nil

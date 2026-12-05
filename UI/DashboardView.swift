@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreImage
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -158,6 +159,22 @@ private struct WindowSelectionControl: View {
 }
 
 struct DashboardView: View {
+    private static let hardwareSummary: String = {
+        var chip = "Apple Silicon"
+        var length = 0
+        let key = "machdep.cpu.brand_string"
+        if sysctlbyname(key, nil, &length, nil, 0) == 0, length > 0 {
+            var bytes = [UInt8](repeating: 0, count: length)
+            if bytes.withUnsafeMutableBytes({ sysctlbyname(key, $0.baseAddress, &length, nil, 0) }) == 0 {
+                let name = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { chip = name }
+            }
+        }
+        let memoryGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded())
+        return memoryGB > 0 ? "\(chip) · \(memoryGB) GB" : chip
+    }()
+
     @ObservedObject var model: AppModel
     @ObservedObject var configuration: ConfigurationStore
     @ObservedObject private var obsClient: OBSWebSocketClient
@@ -374,9 +391,12 @@ struct DashboardView: View {
                     Text(model.isCapturing ? "OUTPUT ACTIVE" : "OUTPUT STOPPED")
                         .font(.system(size: 9, weight: .bold, design: .rounded))
                         .tracking(0.6)
-                    Text("Apple Silicon · macOS")
+                    Text(Self.hardwareSummary)
                         .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .help("Chip and installed memory")
                 }
                 Spacer(minLength: 0)
             }
@@ -779,6 +799,11 @@ struct DashboardView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(Color.labBlue)
                 .disabled(model.status == .choosingSource || model.status == .starting)
+
+                if model.status == .choosingSource && !model.isLoadingManualSources {
+                    Button("Choose manually") { model.switchToManualSourcePicker() }
+                        .buttonStyle(.bordered)
+                }
 
                 if model.isCapturing {
                     Button(role: .destructive) {

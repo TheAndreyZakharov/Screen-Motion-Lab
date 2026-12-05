@@ -303,6 +303,17 @@ final class SceneRenderEngine {
         foregroundWindowRect: NormalizedBlurMask?,
         privacyProtectionAvailable: Bool
     ) {
+        let nextBlurMasks = blurMasks.prefix(32).map(\.metalValue)
+        let nextAlwaysBlurMasks = alwaysBlurMasks.prefix(32).map(\.metalValue)
+        let nextPrivacyMasks = privacyMasks.prefix(32).map(\.metalValue)
+        lock.lock()
+        guard parameters.scene != scene || parameters.blurMasks != nextBlurMasks
+                || parameters.alwaysBlurMasks != nextAlwaysBlurMasks || parameters.privacyMasks != nextPrivacyMasks
+                || parameters.foregroundWindowRect != foregroundWindowRect
+                || parameters.privacyProtectionAvailable != privacyProtectionAvailable else {
+            lock.unlock()
+            return
+        }
         let outputColorSpace = scene.activeOutputColorSpace
         let shaderBackground = Self.shaderColor(scene.backgroundColor, colorSpace: outputColorSpace)
         let shaderBackgroundSecondary = Self.shaderColor(scene.backgroundGradient?.endColor ?? scene.backgroundColor, colorSpace: outputColorSpace)
@@ -310,8 +321,6 @@ final class SceneRenderEngine {
         let shaderBorderColor = Self.shaderColor(scene.windowBorderColor, colorSpace: outputColorSpace)
         let shaderCursorColor = Self.shaderColor(scene.cursor.color, colorSpace: outputColorSpace)
         let shaderClickColor = Self.shaderColor(scene.cursor.clickColor, colorSpace: outputColorSpace)
-        lock.lock()
-        let nextPrivacyMasks = privacyMasks.prefix(32).map(\.metalValue)
         let privacyMasksChanged = parameters.privacyMasks != nextPrivacyMasks
         let backgroundImageChanged = parameters.scene.backgroundImageBookmark != scene.backgroundImageBookmark
         let cursorSettings = scene.cursor
@@ -326,8 +335,8 @@ final class SceneRenderEngine {
         parameters = Parameters(
             scene: scene,
             systemReduceMotionEnabled: parameters.systemReduceMotionEnabled,
-            blurMasks: blurMasks.prefix(32).map(\.metalValue),
-            alwaysBlurMasks: alwaysBlurMasks.prefix(32).map(\.metalValue),
+            blurMasks: nextBlurMasks,
+            alwaysBlurMasks: nextAlwaysBlurMasks,
             privacyMasks: nextPrivacyMasks,
             shaderBackground: shaderBackground,
             shaderBackgroundSecondary: shaderBackgroundSecondary,
@@ -1039,9 +1048,9 @@ final class SceneRenderEngine {
             let captureIsActive = self.captureIsActive
             let isFrozen = self.frozenSource != nil
             parameterLock.unlock()
-            let latestSource = sourceFrameStore.latest
-            let sourceIsCurrent = latestSource.epoch == sourceEpoch
-                && sourceGeneration.map { $0 == latestSource.generation } != false
+            // GPU work is single-flight. A newer frame from the same source
+            // doesn't invalidate this completed frame. A source reset still does.
+            let sourceIsCurrent = sourceFrameStore.latest.epoch == sourceEpoch
             if buffer.status == .completed,
                configurationIsCurrent,
                sourceIsCurrent {
@@ -1191,7 +1200,16 @@ final class SceneRenderEngine {
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return lifetimes }
         encoder.setRenderPipelineState(pipeline)
+        let outputWidth = CGFloat(destination.width)
+        let outputHeight = CGFloat(destination.height)
         for (texture, rect, crop, shape, blur) in layers {
+            guard rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite else { continue }
+            let left = Int(max(0, min(1, rect.minX)) * outputWidth)
+            let top = Int(max(0, min(1, rect.minY)) * outputHeight)
+            let right = Int(ceil(max(0, min(1, rect.maxX)) * outputWidth))
+            let bottom = Int(ceil(max(0, min(1, rect.maxY)) * outputHeight))
+            guard left < right, top < bottom else { continue }
+            encoder.setScissorRect(MTLScissorRect(x: left, y: top, width: right - left, height: bottom - top))
             var uniforms = LiveOverlayUniforms(
                 rect: SIMD4<Float>(Float(rect.minX), Float(rect.minY), Float(rect.width), Float(rect.height)),
                 crop: crop,

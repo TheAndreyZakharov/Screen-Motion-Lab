@@ -556,6 +556,8 @@ final class AppModel: ObservableObject {
 
     private func performShutdown() async {
         screenPermissionRecheckTask?.cancel()
+        SCContentSharingPicker.shared.isActive = false
+        if let pickerObserver { SCContentSharingPicker.shared.remove(pickerObserver) }
         liveOverlaySources.stop()
         captureSourceGeneration &+= 1
         windowCatalogRequestGeneration &+= 1
@@ -1491,22 +1493,14 @@ final class AppModel: ObservableObject {
             configuration.excludedBundleIDs = [Bundle.main.bundleIdentifier ?? "com.screenmotionlab.app"]
         }
         picker.defaultConfiguration = configuration
+        picker.isActive = true
         picker.present()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard let self, self.status == .choosingSource else { return }
-            self.refreshScreenCapturePermission()
-            // Do not trigger the system permission prompt from the timer while the picker is open.
-            guard self.fullScreenRecordingPermissionGranted else { return }
-            if #available(macOS 27.0, *) {
-                guard !picker.isActive else { return }
-            } else {
-                // Older macOS versions can fail to present the system picker without
-                // reporting an active session. The local picker remains a reliable fallback.
-            }
-            self.recordDiagnostic("Using built-in source picker", details: "The macOS sharing picker did not become active after presentation.")
-            self.presentManualSourcePicker()
-        }
+    }
+
+    func switchToManualSourcePicker() {
+        guard status == .choosingSource, !isLoadingManualSources, !isShuttingDown else { return }
+        SCContentSharingPicker.shared.isActive = false
+        presentManualSourcePicker()
     }
 
     func dismissManualSourcePicker() {
@@ -2043,13 +2037,20 @@ final class AppModel: ObservableObject {
     }
 
     fileprivate func pickerCancelled() {
-        if status == .choosingSource { status = choosingSourceWhileCapturing ? .live : .idle }
+        if status == .choosingSource, !isLoadingManualSources, !manualSourcePickerPresented {
+            status = choosingSourceWhileCapturing ? .live : .idle
+        }
+    }
+
+    fileprivate func pickerSelected(_ filter: SCContentFilter) async {
+        guard SCContentSharingPicker.shared.isActive, !isLoadingManualSources, !manualSourcePickerPresented else { return }
+        await received(filter: filter)
     }
 
     fileprivate func pickerFailed(_ error: Error) {
         recordDiagnostic("System source picker failed", details: error.localizedDescription)
         if status == .choosingSource {
-            presentManualSourcePicker()
+            switchToManualSourcePicker()
         } else {
             errorMessage = error.localizedDescription
             status = .failed
@@ -4010,7 +4011,8 @@ final class AppModel: ObservableObject {
             }
         }
         blurMasks = masks(for: targetIDs)
-        let protectedMasks = alwaysBlurredWindowFrames.values.compactMap { frame -> NormalizedBlurMask? in
+        let protectedMasks = alwaysBlurredWindowFrames.keys.sorted().compactMap { id -> NormalizedBlurMask? in
+            guard let frame = alwaysBlurredWindowFrames[id] else { return nil }
             let clipped = frame.insetBy(dx: -4, dy: -4).intersection(sourceFrame)
             guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { return nil }
             return NormalizedBlurMask(
@@ -4952,7 +4954,7 @@ final class SharingPickerObserver: NSObject, SCContentSharingPickerObserver {
         for stream: SCStream?
     ) {
         Task { @MainActor [weak model] in
-            await model?.received(filter: filter)
+            await model?.pickerSelected(filter)
         }
     }
 
