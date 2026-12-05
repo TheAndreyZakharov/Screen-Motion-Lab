@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 enum OverlayAnchor: String, CaseIterable, Codable, Identifiable {
@@ -46,6 +47,7 @@ enum WebcamShape: String, CaseIterable, Codable, Identifiable {
 }
 
 struct WebcamConfiguration: Codable, Equatable {
+    static let minimumCropSpan: Float = 0.05
     var enabled = false
     var deviceID: String?
     var anchor: OverlayAnchor = .bottomRight
@@ -111,8 +113,8 @@ struct WebcamConfiguration: Codable, Equatable {
         let base = CGRect(x: CGFloat(cropLeft), y: CGFloat(cropTop),
                           width: 1 - CGFloat(cropLeft + cropRight),
                           height: 1 - CGFloat(cropTop + cropBottom))
-        let baseAspect = cameraAspect * base.width / max(base.height, 0.1)
-        let fitWidth = shape == .original ? CGFloat(1) : min(1, 1 / max(baseAspect, 0.1))
+        let baseAspect = cameraAspect * base.width / max(base.height, 0.0001)
+        let fitWidth = shape == .original ? CGFloat(1) : min(1, 1 / max(baseAspect, 0.0001))
         let fitHeight = shape == .original ? CGFloat(1) : min(1, baseAspect)
         let cropWidth = base.width * fitWidth / CGFloat(zoom)
         let cropHeight = base.height * fitHeight / CGFloat(zoom)
@@ -120,6 +122,55 @@ struct WebcamConfiguration: Codable, Equatable {
                       y: min(max(CGFloat(focusY) - cropHeight / 2, base.minY), base.maxY - cropHeight),
                       width: cropWidth, height: cropHeight)
     }
+
+    mutating func normalize(outputAspect: Float) {
+        let maximumCanvasWidth = max(0.08, min(0.6, 0.82 / outputAspect))
+        maximumWidth = min(max(maximumWidth, 0.08), maximumCanvasWidth)
+        minimumWidth = min(max(minimumWidth, 0.05), maximumWidth)
+        cropLeft = min(max(cropLeft, 0), 1 - Self.minimumCropSpan)
+        cropRight = min(max(cropRight, 0), 1 - Self.minimumCropSpan - cropLeft)
+        cropTop = min(max(cropTop, 0), 1 - Self.minimumCropSpan)
+        cropBottom = min(max(cropBottom, 0), 1 - Self.minimumCropSpan - cropTop)
+        zoom = min(max(zoom, 1), 4)
+        focusX = min(max(focusX, 0), 1)
+        focusY = min(max(focusY, 0), 1)
+        if let x = positionXPreference { positionXPreference = min(max(x, 0), 1) }
+        if let y = positionYPreference { positionYPreference = min(max(y, 0), 1) }
+    }
+
+    func presentationSize(width: CGFloat, outputAspect: CGFloat, sourceAspect: CGFloat) -> CGSize {
+        let crop = sourceCrop(cameraAspect: sourceAspect)
+        let aspect = sourceAspect * crop.width / max(crop.height, 0.0001)
+        let height = width * outputAspect / max(aspect, 0.0001)
+        let scale = min(1, 0.95 / max(height, 0.0001))
+        return CGSize(width: width * scale, height: height * scale)
+    }
+
+    func placementRect(size: CGSize) -> CGRect {
+        let margin: CGFloat = 0.025
+        return CGRect(x: min(max(position.x - size.width / 2, margin), 1 - margin - size.width),
+                      y: min(max(position.y - size.height / 2, margin), 1 - margin - size.height),
+                      width: size.width, height: size.height)
+    }
+}
+
+struct CameraWindowSource: Hashable, Codable {
+    let windowID: UInt32
+    let processID: Int32
+    let bundleIdentifier: String
+}
+
+enum CameraOverlaySource: Hashable, Codable {
+    case device(String)
+    case window(CameraWindowSource)
+}
+
+struct CameraOverlayLayer: Identifiable, Equatable, Codable {
+    static let maximumCount = 16
+    var id = UUID()
+    var source: CameraOverlaySource
+    var name: String
+    var layout: WebcamConfiguration
 }
 
 struct WebOverlayConfiguration: Codable, Equatable, Identifiable {
@@ -910,6 +961,7 @@ struct SceneConfiguration: Codable, Equatable {
     var sceneMode: SceneMode = .screen
     // Optional fields keep profiles written before live overlays decodable.
     var webcamConfiguration: WebcamConfiguration?
+    var cameraOverlayLayers: [CameraOverlayLayer]?
     var webcamOnlyPreference: Bool?
     var webOverlayConfigurations: [WebOverlayConfiguration]?
     var blurMode: BlurMode = .off
@@ -975,6 +1027,13 @@ struct SceneConfiguration: Codable, Equatable {
     var webcam: WebcamConfiguration {
         get { webcamConfiguration ?? WebcamConfiguration() }
         set { webcamConfiguration = newValue }
+    }
+    var additionalCameras: [CameraOverlayLayer] {
+        get { cameraOverlayLayers ?? [] }
+        set { cameraOverlayLayers = newValue.isEmpty ? nil : newValue }
+    }
+    var enabledCameraSources: Set<CameraOverlaySource> {
+        Set(additionalCameras.filter { $0.layout.enabled }.map(\.source))
     }
     var webcamOnly: Bool {
         get { webcamOnlyPreference ?? false }
@@ -1059,24 +1118,19 @@ struct SceneConfiguration: Codable, Equatable {
     }
 
     mutating func normalize() {
+        outputWidth = min(max(outputWidth, 640), 7680)
+        outputHeight = min(max(outputHeight, 360), 4320)
+        let outputAspect = Float(outputWidth) / Float(outputHeight)
         if var webcamConfiguration {
-            let maximumCanvasWidth = min(0.6, 0.82 * Float(outputHeight) / Float(max(outputWidth, 1)))
-            webcamConfiguration.maximumWidth = min(max(webcamConfiguration.maximumWidth, 0.08), maximumCanvasWidth)
-            webcamConfiguration.minimumWidth = min(max(webcamConfiguration.minimumWidth, 0.05), webcamConfiguration.maximumWidth)
-            webcamConfiguration.cropLeft = min(max(webcamConfiguration.cropLeft, 0), 0.45)
-            webcamConfiguration.cropRight = min(max(webcamConfiguration.cropRight, 0), 0.45)
-            webcamConfiguration.cropTop = min(max(webcamConfiguration.cropTop, 0), 0.45)
-            webcamConfiguration.cropBottom = min(max(webcamConfiguration.cropBottom, 0), 0.45)
-            webcamConfiguration.zoom = min(max(webcamConfiguration.zoom, 1), 4)
-            webcamConfiguration.focusX = min(max(webcamConfiguration.focusX, 0), 1)
-            webcamConfiguration.focusY = min(max(webcamConfiguration.focusY, 0), 1)
-            if let x = webcamConfiguration.positionXPreference {
-                webcamConfiguration.positionXPreference = min(max(x, 0), 1)
-            }
-            if let y = webcamConfiguration.positionYPreference {
-                webcamConfiguration.positionYPreference = min(max(y, 0), 1)
-            }
+            webcamConfiguration.normalize(outputAspect: outputAspect)
             self.webcamConfiguration = webcamConfiguration
+        }
+        var layerIDs = Set<UUID>()
+        cameraOverlayLayers = cameraOverlayLayers?.prefix(CameraOverlayLayer.maximumCount).compactMap { layer in
+            guard layerIDs.insert(layer.id).inserted else { return nil }
+            var layer = layer
+            layer.layout.normalize(outputAspect: outputAspect)
+            return layer
         }
         frameCornerRadius = min(max(frameCornerRadius, 0), 120)
         webOverlayConfigurations = webOverlayConfigurations?.prefix(8).map { overlay in
@@ -1091,8 +1145,6 @@ struct SceneConfiguration: Codable, Equatable {
             }
             return overlay
         }
-        outputWidth = min(max(outputWidth, 640), 7680)
-        outputHeight = min(max(outputHeight, 360), 4320)
         let requestedOutputRate = min(max(outputFramesPerSecond, 24), 120)
         outputFramesPerSecond = [24, 25, 30, 50, 60, 120].min {
             abs($0 - requestedOutputRate) < abs($1 - requestedOutputRate)

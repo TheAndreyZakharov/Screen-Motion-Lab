@@ -1,21 +1,37 @@
 import AppKit
 import AVFoundation
 import CoreVideo
+import ScreenCaptureKit
 import WebKit
 
-/// Keeps capture and browser content independent from ScreenCaptureKit. The renderer
-/// reads immutable snapshots; no WebKit or capture-session work runs on its queue.
-final class LiveOverlaySources: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+/// Captures each distinct camera device or window once, independently of its layout.
+final class LiveOverlaySources {
     struct Snapshot {
         let camera: CVPixelBuffer?
+        let cameraFrames: [CameraOverlaySource: CVPixelBuffer]
         let webImages: [UUID: CGImage]
     }
 
     private let lock = NSLock()
-    private let sessionQueue = DispatchQueue(label: "com.screenmotionlab.webcam.session")
-    private let videoQueue = DispatchQueue(label: "com.screenmotionlab.webcam.frames")
-    let session = AVCaptureSession()
-    private var cameraFrame: CVPixelBuffer?
+    private let sessionQueue = DispatchQueue(label: "com.screenmotionlab.camera.sessions", qos: .userInitiated)
+    private let videoQueue = DispatchQueue(label: "com.screenmotionlab.camera.frames", qos: .userInteractive)
+    // Device sessions and their start/stop operations belong to sessionQueue.
+    private var deviceCaptures: [String: DeviceCameraCapture] = [:]
+    // Window capture configuration belongs to the main actor.
+    private var windowCaptures: [CameraWindowSource: WindowCameraCapture] = [:]
+    private var windowLookupTask: Task<Void, Never>?
+    private var wantedWindows: Set<CameraWindowSource> = []
+    private var windowLookupRevision = 0
+    private var activeTokens: [CameraOverlaySource: UUID] = [:]
+    private var wantedDeviceIDs: Set<String> = []
+    private var cameraFrames: [CameraOverlaySource: CVPixelBuffer] = [:]
+    private var cameraErrors: [CameraOverlaySource: String] = [:]
+    private var primaryKey: CameraOverlaySource?
+    private var usesCameraAsSource = false
+    private var requestedWebcam: WebcamConfiguration?
+    private var requestedDevices: Set<String> = []
+    private var cameraPermissionPending = false
+
     private var webImages: [UUID: CGImage] = [:]
     private var webViews: [UUID: WKWebView] = [:]
     private var webURLs: [UUID: URL] = [:]
@@ -23,11 +39,6 @@ final class LiveOverlaySources: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private let webPolicy = OverlayWebPolicy()
     private var webHostWindow: NSWindow?
     private var snapshotTimer: Timer?
-    private var selectedDeviceID: String?
-    private var cameraRequested = false
-    private var cameraPermissionPending = false
-    private var requestedCameraDeviceID: String?
-    private var usesCameraAsSource = false
     var onCameraFrame: ((CVPixelBuffer) -> Void)?
     var onContentChanged: (() -> Void)?
     var onCameraAccessDenied: (() -> Void)?
@@ -38,96 +49,230 @@ final class LiveOverlaySources: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
             mediaType: .video,
             position: .unspecified
-        ).devices.filter { $0.isConnected }
+        ).devices.filter { $0.isConnected && $0.localizedName != "Screen Motion Lab Camera" }
     }
 
     func snapshot() -> Snapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        return Snapshot(camera: cameraFrame, webImages: webImages)
+        lock.withLock {
+            Snapshot(camera: primaryKey.flatMap { cameraFrames[$0] }, cameraFrames: cameraFrames, webImages: webImages)
+        }
     }
 
-    /// Call on the main actor. The camera prompt appears only after enabling it.
-    func configure(scene: SceneConfiguration) {
-        let webcam = scene.webcam
-        cameraRequested = webcam.enabled || scene.webcamOnly
+    func cameraPreview(for source: CameraOverlaySource?) -> (CVPixelBuffer?, String?) {
+        lock.withLock {
+            guard let key = source ?? primaryKey else { return (nil, nil) }
+            return (cameraFrames[key], cameraErrors[key])
+        }
+    }
+
+    @MainActor
+    func configure(scene: SceneConfiguration, blockedBundles: Set<String>, retryWindows: Bool = false) {
+        let enabled = scene.additionalCameras.filter { $0.layout.enabled }
+        requestedWebcam = scene.webcam.enabled || scene.webcamOnly ? scene.webcam : nil
+        requestedDevices = Set(enabled.compactMap {
+            if case .device(let id) = $0.source { return id }
+            return nil
+        })
         lock.withLock { usesCameraAsSource = scene.webcamOnly }
-        configureCamera(deviceID: webcam.deviceID)
+        configureDevices()
+
+        let excludedIDs = Set(scene.trackedWindows.filter(\.isPrivate).map(\.id))
+        let windows = Set(enabled.compactMap { layer -> CameraWindowSource? in
+            guard case .window(let window) = layer.source,
+                  !excludedIDs.contains(window.windowID), !blockedBundles.contains(window.bundleIdentifier),
+                  window.bundleIdentifier != Bundle.main.bundleIdentifier else { return nil }
+            return window
+        })
+        configureWindows(windows, retry: retryWindows)
         configureWebViews(scene: scene)
     }
 
-    private func configureCamera(deviceID: String?) {
-        requestedCameraDeviceID = deviceID
-        guard cameraRequested else { stopCamera(); return }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            startCamera(deviceID: deviceID)
-        case .notDetermined:
-            if !cameraPermissionPending {
-                cameraPermissionPending = true
-                AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        self.cameraPermissionPending = false
-                        guard self.cameraRequested else { return }
-                        if allowed { self.startCamera(deviceID: self.requestedCameraDeviceID) }
-                        else { self.onCameraAccessDenied?() }
-                    }
+    @MainActor
+    func refreshDevices() {
+        configureDevices()
+    }
+
+    @MainActor
+    private func configureDevices() {
+        let hasRequests = requestedWebcam != nil || !requestedDevices.isEmpty
+        let authorization = AVCaptureDevice.authorizationStatus(for: .video)
+        guard hasRequests, authorization == .authorized else {
+            lock.withLock {
+                primaryKey = nil
+                for id in requestedDevices {
+                    cameraErrors[.device(id)] = "Allow camera access in System Settings."
                 }
             }
-        default:
-            stopCamera()
-            onCameraAccessDenied?()
+            reconcileDevices([:])
+            guard hasRequests else { return }
+            if authorization == .notDetermined {
+                guard !cameraPermissionPending else { return }
+                cameraPermissionPending = true
+                Task { @MainActor [weak self] in
+                    _ = await AVCaptureDevice.requestAccess(for: .video)
+                    guard let self else { return }
+                    self.cameraPermissionPending = false
+                    self.configureDevices()
+                }
+            } else {
+                onCameraAccessDenied?()
+            }
+            return
         }
+
+        let devices = Self.cameras
+        let deviceByID = Dictionary(devices.map { ($0.uniqueID, $0) }, uniquingKeysWith: { first, _ in first })
+        let primaryDevice = requestedWebcam.flatMap { webcam in
+            if let id = webcam.deviceID { return deviceByID[id] }
+            let defaultID = AVCaptureDevice.default(for: .video)?.uniqueID
+            return defaultID.flatMap { deviceByID[$0] } ?? devices.first
+        }
+        var desired = deviceByID.filter { requestedDevices.contains($0.key) }
+        if let primaryDevice { desired[primaryDevice.uniqueID] = primaryDevice }
+        lock.withLock {
+            primaryKey = primaryDevice.map { .device($0.uniqueID) }
+            for id in requestedDevices where desired[id] == nil {
+                cameraErrors[.device(id)] = "Camera disconnected or unavailable."
+            }
+        }
+        if requestedWebcam != nil, primaryDevice == nil { onCameraUnavailable?() }
+        reconcileDevices(desired)
+        onContentChanged?()
     }
 
-    private func startCamera(deviceID: String?) {
+    private func reconcileDevices(_ desired: [String: AVCaptureDevice]) {
+        lock.withLock {
+            wantedDeviceIDs = Set(desired.keys)
+            for key in Array(activeTokens.keys) {
+                if case .device(let id) = key, !wantedDeviceIDs.contains(id) {
+                    activeTokens[key] = nil
+                    cameraFrames[key] = nil
+                }
+            }
+        }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if self.session.isRunning && self.selectedDeviceID == deviceID { return }
-            self.session.beginConfiguration()
-            self.session.sessionPreset = .high
-            self.session.inputs.forEach { self.session.removeInput($0) }
-            self.session.outputs.forEach { self.session.removeOutput($0) }
-            let camera = Self.cameras.first(where: { $0.uniqueID == deviceID }) ?? Self.cameras.first
-            if camera == nil {
-                DispatchQueue.main.async { [weak self] in self?.onCameraUnavailable?() }
+            for id in Array(self.deviceCaptures.keys) where desired[id] == nil {
+                self.deviceCaptures.removeValue(forKey: id)?.stop()
             }
-            if let camera,
-               let input = try? AVCaptureDeviceInput(device: camera),
-               self.session.canAddInput(input) {
-                self.session.addInput(input)
-                let output = AVCaptureVideoDataOutput()
-                output.alwaysDiscardsLateVideoFrames = true
-                output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-                output.setSampleBufferDelegate(self, queue: self.videoQueue)
-                if self.session.canAddOutput(output) { self.session.addOutput(output) }
-                self.selectedDeviceID = deviceID
+            for (id, device) in desired {
+                let key = CameraOverlaySource.device(id)
+                if let capture = self.deviceCaptures[id],
+                   self.lock.withLock({ self.activeTokens[key] == capture.token }), capture.session.isRunning { continue }
+                self.deviceCaptures.removeValue(forKey: id)?.stop()
+                let capture = DeviceCameraCapture()
+                let token = capture.token
+                guard self.register(key, token: token) else { continue }
+                capture.onFrame = { [weak self] frame in self?.receive(frame, key: key, token: token) }
+                capture.onFailure = { [weak self] message in self?.fail(key, token: token, message: message) }
+                if capture.start(device: device, queue: self.videoQueue) {
+                    self.deviceCaptures[id] = capture
+                } else {
+                    self.fail(key, token: token, message: "Camera could not start. Check whether another app is using it.")
+                }
             }
-            self.session.commitConfiguration()
-            if !self.session.isRunning && !self.session.inputs.isEmpty { self.session.startRunning() }
         }
     }
 
-    private func stopCamera() {
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            if self.session.isRunning { self.session.stopRunning() }
-            self.selectedDeviceID = nil
-            self.lock.lock()
-            self.cameraFrame = nil
-            self.lock.unlock()
+    @MainActor
+    private func configureWindows(_ desired: Set<CameraWindowSource>, retry: Bool) {
+        guard desired != wantedWindows || retry else { return }
+        wantedWindows = desired
+        windowLookupRevision += 1
+        let revision = windowLookupRevision
+        windowLookupTask?.cancel()
+        windowLookupTask = nil
+        for source in Array(windowCaptures.keys) {
+            let failed = lock.withLock { cameraErrors[.window(source)] != nil }
+            if !desired.contains(source) || (retry && failed) {
+                lock.withLock {
+                    activeTokens[.window(source)] = nil
+                    cameraFrames[.window(source)] = nil
+                    cameraErrors[.window(source)] = nil
+                }
+                windowCaptures.removeValue(forKey: source)?.stop()
+            }
+        }
+        let missing = desired.subtracting(windowCaptures.keys)
+        guard !missing.isEmpty else { onContentChanged?(); return }
+        guard CGPreflightScreenCaptureAccess() else {
+            lock.withLock {
+                for source in missing { cameraErrors[.window(source)] = "Allow Screen Recording in System Settings." }
+            }
+            return
+        }
+
+        windowLookupTask = Task { @MainActor [weak self] in
+            do {
+                let catalog = try await WindowCatalogRequest.load(timeoutNanoseconds: 3_000_000_000)
+                guard let self, !Task.isCancelled, self.windowLookupRevision == revision else { return }
+                for source in missing {
+                    let key = CameraOverlaySource.window(source)
+                    guard let window = catalog.windows.first(where: {
+                        $0.windowID == source.windowID && $0.owningApplication?.processID == source.processID
+                            && $0.owningApplication?.bundleIdentifier == source.bundleIdentifier
+                    }) else {
+                        self.lock.withLock { self.cameraErrors[key] = "Window unavailable. Reconnect its regions to an open window." }
+                        continue
+                    }
+                    let capture = WindowCameraCapture()
+                    let token = capture.token
+                    guard self.register(key, token: token) else { continue }
+                    self.windowCaptures[source] = capture
+                    capture.onFrame = { [weak self] frame in self?.receive(frame, key: key, token: token) }
+                    capture.onFailure = { [weak self] message in self?.fail(key, token: token, message: message) }
+                    capture.start(window: window, queue: self.videoQueue)
+                }
+            } catch {
+                guard let self, !Task.isCancelled, self.windowLookupRevision == revision else { return }
+                self.lock.withLock {
+                    for source in missing { self.cameraErrors[.window(source)] = "Could not find the capture window." }
+                }
+            }
         }
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        lock.lock()
-        cameraFrame = buffer
-        let cameraIsSource = usesCameraAsSource
-        lock.unlock()
-        if cameraIsSource { onCameraFrame?(buffer) }
+    @MainActor
+    func refreshWindowDimensions(_ windows: [WindowDescriptor]) {
+        for window in windows {
+            guard let source = window.cameraSource else { continue }
+            windowCaptures[source]?.updateSize(width: window.width, height: window.height)
+        }
+    }
+
+    private func register(_ key: CameraOverlaySource, token: UUID) -> Bool {
+        lock.withLock {
+            if case .device(let id) = key, !wantedDeviceIDs.contains(id) { return false }
+            activeTokens[key] = token
+            cameraFrames[key] = nil
+            cameraErrors[key] = nil
+            return true
+        }
+    }
+
+    private func receive(_ frame: CVPixelBuffer?, key: CameraOverlaySource, token: UUID) {
+        let result: (accepted: Bool, primary: Bool) = lock.withLock {
+            guard activeTokens[key] == token else { return (false, false) }
+            if frame == nil, cameraFrames[key] == nil { return (false, false) }
+            cameraFrames[key] = frame
+            if frame != nil { cameraErrors[key] = nil }
+            return (true, usesCameraAsSource && primaryKey == key)
+        }
+        guard result.accepted else { return }
+        if result.primary, let frame { onCameraFrame?(frame) }
         else { onContentChanged?() }
+    }
+
+    private func fail(_ key: CameraOverlaySource, token: UUID, message: String) {
+        let primary = lock.withLock {
+            guard activeTokens[key] == token else { return false }
+            activeTokens[key] = nil
+            cameraFrames[key] = nil
+            cameraErrors[key] = message
+            return primaryKey == key
+        }
+        if primary { DispatchQueue.main.async { [weak self] in self?.onCameraUnavailable?() } }
+        onContentChanged?()
     }
 
     private func configureWebViews(scene: SceneConfiguration) {
@@ -208,15 +353,178 @@ final class LiveOverlaySources: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
+    @MainActor
     func stop() {
         snapshotTimer?.invalidate()
         snapshotTimer = nil
         for id in webViews.keys { removeWebView(id: id) }
         webHostWindow?.orderOut(nil)
         webHostWindow = nil
-        cameraRequested = false
-        lock.withLock { usesCameraAsSource = false }
-        stopCamera()
+        requestedWebcam = nil
+        requestedDevices = []
+        lock.withLock {
+            activeTokens.removeAll()
+            cameraFrames.removeAll()
+            primaryKey = nil
+            usesCameraAsSource = false
+        }
+        configureWindows([], retry: true)
+        reconcileDevices([:])
+    }
+}
+
+private final class DeviceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    let token = UUID()
+    let session = AVCaptureSession()
+    private var errorObserver: NSObjectProtocol?
+    var onFrame: ((CVPixelBuffer) -> Void)?
+    var onFailure: ((String) -> Void)?
+
+    func start(device: AVCaptureDevice, queue: DispatchQueue) -> Bool {
+        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return false }
+        let output = AVCaptureVideoDataOutput()
+        output.alwaysDiscardsLateVideoFrames = true
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        output.setSampleBufferDelegate(self, queue: queue)
+        session.beginConfiguration()
+        if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
+        session.addInput(input)
+        let canAddOutput = session.canAddOutput(output)
+        if canAddOutput { session.addOutput(output) }
+        session.commitConfiguration()
+        guard canAddOutput else { return false }
+        errorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
+        ) { [weak self] notification in
+            let error = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
+            self?.onFailure?(error?.localizedDescription ?? "Camera stopped.")
+        }
+        session.startRunning()
+        if !session.isRunning { stop() }
+        return session.isRunning
+    }
+
+    func stop() {
+        if let errorObserver { NotificationCenter.default.removeObserver(errorObserver) }
+        errorObserver = nil
+        if session.isRunning { session.stopRunning() }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if let frame = sampleBuffer.imageBuffer { onFrame?(frame) }
+    }
+}
+
+private final class WindowCameraCapture: NSObject, SCStreamOutput, SCStreamDelegate {
+    let token = UUID()
+    var onFrame: ((CVPixelBuffer?) -> Void)?
+    var onFailure: ((String) -> Void)?
+    // Only lifecycle methods on the main actor access this state.
+    private var stream: SCStream?
+    private var operation: Task<Void, Never>?
+    private var size = CGSize.zero
+    private var requestedSize = CGSize.zero
+    private var ready = false
+
+    @MainActor
+    func start(window: SCWindow, queue: DispatchQueue) {
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = CGFloat(max(filter.pointPixelScale, 1))
+        let dimensions = Self.captureSize(width: window.frame.width * scale, height: window.frame.height * scale)
+        size = dimensions
+        requestedSize = dimensions
+        self.scale = scale
+        let stream = SCStream(filter: filter, configuration: Self.configuration(size: dimensions), delegate: self)
+        do {
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        } catch {
+            onFailure?(error.localizedDescription)
+            return
+        }
+        self.stream = stream
+        operation = Task { @MainActor [weak self] in
+            do {
+                try await stream.startCapture()
+                guard let self, self.stream === stream else { try? await stream.stopCapture(); return }
+                self.operation = nil
+                self.ready = true
+                self.applySizeIfNeeded()
+            } catch {
+                guard let self, self.stream === stream else { return }
+                self.operation = nil
+                self.stream = nil
+                self.onFailure?(error.localizedDescription)
+            }
+        }
+    }
+
+    private var scale: CGFloat = 1
+
+    @MainActor
+    func updateSize(width: Int, height: Int) {
+        requestedSize = Self.captureSize(width: CGFloat(width) * scale, height: CGFloat(height) * scale)
+        applySizeIfNeeded()
+    }
+
+    @MainActor
+    private func applySizeIfNeeded() {
+        guard ready, operation == nil, let stream, requestedSize != size else { return }
+        let next = requestedSize
+        operation = Task { @MainActor [weak self] in
+            let updated = (try? await stream.updateConfiguration(Self.configuration(size: next))) != nil
+            guard let self, self.stream === stream else { return }
+            self.operation = nil
+            self.size = next
+            if updated { self.applySizeIfNeeded() }
+        }
+    }
+
+    @MainActor
+    func stop() {
+        guard let stream else { return }
+        self.stream = nil
+        if ready {
+            let pending = operation
+            Task {
+                await pending?.value
+                try? await stream.stopCapture()
+            }
+        }
+        operation = nil
+    }
+
+    private static func captureSize(width: CGFloat, height: CGFloat) -> CGSize {
+        let factor = min(1, 2560 / max(width, height, 1))
+        return CGSize(width: max(2, Int(width * factor) & ~1), height: max(2, Int(height * factor) & ~1))
+    }
+
+    private static func configuration(size: CGSize) -> SCStreamConfiguration {
+        let configuration = SCStreamConfiguration()
+        configuration.width = Int(size.width)
+        configuration.height = Int(size.height)
+        configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        configuration.queueDepth = 3
+        configuration.showsCursor = false
+        configuration.capturesAudio = false
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.ignoreGlobalClipSingleWindow = true
+        return configuration
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
+        guard outputType == .screen, sampleBuffer.isValid,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let value = attachments.first?[.status] as? Int, let status = SCFrameStatus(rawValue: value) else { return }
+        switch status {
+        case .complete: if let frame = sampleBuffer.imageBuffer { onFrame?(frame) }
+        case .blank, .suspended, .stopped: onFrame?(nil)
+        default: break
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onFailure?(error.localizedDescription)
     }
 }
 

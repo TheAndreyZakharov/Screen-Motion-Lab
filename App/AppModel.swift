@@ -958,13 +958,18 @@ final class AppModel: ObservableObject {
         }
         liveOverlaySources.onCameraFrame = { [weak self] frame in
             Task { @MainActor [weak self] in
-                guard let self, self.webcamOnlyCaptureActive, !self.isShuttingDown else { return }
+                guard let self, self.webcamOnlyCaptureActive, !self.isShuttingDown,
+                      self.liveOverlaySources.cameraPreview(for: nil).0 === frame else { return }
                 self.frameBuffer.publish(frame)
                 if !self.hasActiveStream {
                     self.hasActiveStream = true
                     self.status = .live
                     self.renderEngine.setCaptureActive(true)
                     self.startPerformanceMonitoring()
+                    if self.configurationStore.scene.enabledCameraSources.contains(where: {
+                        if case .window = $0 { return true }
+                        return false
+                    }) { self.startWindowRefreshIfNeeded() }
                 }
                 let size = "\(CVPixelBufferGetWidth(frame)) × \(CVPixelBufferGetHeight(frame))"
                 if self.sourceSize != size { self.sourceSize = size }
@@ -974,17 +979,17 @@ final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.errorMessage = "Allow camera access in macOS System Settings to use the webcam."
-                if self.webcamOnlyCaptureActive { self.status = .failed }
+                self.invalidateFailedWebcamOnlyOutput()
             }
         }
         liveOverlaySources.onCameraUnavailable = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.errorMessage = "No camera is available. Connect a webcam or select a different camera."
-                if self.webcamOnlyCaptureActive { self.status = .failed }
+                self.invalidateFailedWebcamOnlyOutput()
             }
         }
-        liveOverlaySources.configure(scene: configurationStore.scene)
+        configureLiveOverlays(configurationStore.scene)
         renderEngine.setSystemReduceMotionEnabled(systemReduceMotionEnabled)
         let memoryPressureSource = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
@@ -1139,10 +1144,12 @@ final class AppModel: ObservableObject {
                     if previous.webcam.enabled != scene.webcam.enabled
                         || previous.webcam.deviceID != scene.webcam.deviceID
                         || previous.webcamOnly != scene.webcamOnly
+                        || previous.enabledCameraSources != scene.enabledCameraSources
+                        || (!scene.enabledCameraSources.isEmpty && previous.trackedWindows != scene.trackedWindows)
                         || previous.webOverlays != scene.webOverlays
                         || previous.outputWidth != scene.outputWidth
                         || previous.outputHeight != scene.outputHeight {
-                        self.liveOverlaySources.configure(scene: scene)
+                        self.configureLiveOverlays(scene)
                     }
                     if previous.selectedWindowID != scene.selectedWindowID,
                        scene.selectedWindowID != nil,
@@ -1375,6 +1382,16 @@ final class AppModel: ObservableObject {
         return result == KERN_SUCCESS ? info.resident_size : 0
     }
 
+    private func invalidateFailedWebcamOnlyOutput() {
+        guard webcamOnlyCaptureActive else { return }
+        hasActiveStream = false
+        status = .failed
+        frameBuffer.clear()
+        outputFrameBuffer.clear()
+        renderEngine.setCaptureActive(false)
+        suspendSyphonForSafeFrameRefresh()
+    }
+
     func startWebcamOnlyCapture() async {
         guard !isShuttingDown else { return }
         let resumeSyphon = syphonShouldPublish
@@ -1394,7 +1411,7 @@ final class AppModel: ObservableObject {
         sourceName = "Webcam"
         status = .starting
         privacyProtectionAvailable = true
-        liveOverlaySources.configure(scene: scene)
+        configureLiveOverlays(scene)
         updateRenderer()
         if resumeSyphon { setSyphonPublishing(true) }
         if AVCaptureDevice.authorizationStatus(for: .video) == .denied {
@@ -2014,7 +2031,7 @@ final class AppModel: ObservableObject {
         if webcamOnlyCaptureActive {
             webcamOnlyCaptureActive = false
             configurationStore.scene.webcamOnly = false
-            liveOverlaySources.configure(scene: configurationStore.scene)
+            configureLiveOverlays(configurationStore.scene)
             frameBuffer.clear()
             renderEngine.setCaptureActive(false)
             hasActiveStream = false
@@ -2886,6 +2903,7 @@ final class AppModel: ObservableObject {
                             title: title.isEmpty ? "Untitled window" : title,
                             applicationName: window.owningApplication?.applicationName ?? "Unknown app",
                             bundleIdentifier: window.owningApplication?.bundleIdentifier,
+                            processID: window.owningApplication?.processID,
                             width: Int(window.frame.width.rounded()),
                             height: Int(window.frame.height.rounded())
                         ),
@@ -2903,6 +2921,7 @@ final class AppModel: ObservableObject {
                         : leftArea > rightArea
                 }
             let refreshedDescriptors = refreshedWindows.map(\.descriptor)
+            liveOverlaySources.refreshWindowDimensions(refreshedDescriptors)
             let refreshedFrames = Dictionary(uniqueKeysWithValues: refreshedWindows.map { ($0.descriptor.id, $0.frame) })
             let catalogChanged = refreshedDescriptors != availableWindows
                 || refreshedFrames != availableWindowFrames
@@ -3066,6 +3085,7 @@ final class AppModel: ObservableObject {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isShuttingDown else { return }
+                    self.liveOverlaySources.refreshDevices()
                     self.scheduleAudioRouteRefresh()
                     self.scheduleOBSSystemAudioRecovery()
                 }
@@ -3324,6 +3344,18 @@ final class AppModel: ObservableObject {
         if !fullScreenRecordingPermissionGranted {
             screenCapturePermissionRestartNeeded = true
         }
+    }
+
+    func refreshCameraSources() async {
+        guard !isShuttingDown else { return }
+        refreshScreenCapturePermission()
+        configureLiveOverlays(configurationStore.scene, retryWindows: true)
+        if fullScreenRecordingPermissionGranted { await refreshAvailableWindows(force: true) }
+    }
+
+    private func configureLiveOverlays(_ scene: SceneConfiguration, retryWindows: Bool = false) {
+        liveOverlaySources.configure(scene: scene,
+            blockedBundles: Set(alwaysBlurredApplications.map(\.bundleIdentifier)), retryWindows: retryWindows)
     }
 
     func restartApplicationToApplyPermission() {
@@ -3739,6 +3771,7 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshAlwaysBlurredWindowRules() {
+        if !configurationStore.scene.enabledCameraSources.isEmpty { configureLiveOverlays(configurationStore.scene) }
         alwaysBlurredWindowFrames = [:]
         windowCatalogLoaded = false
         updateBlurMasks()

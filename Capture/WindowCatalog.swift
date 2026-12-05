@@ -16,8 +16,14 @@ struct WindowDescriptor: Identifiable, Equatable {
     let title: String
     let applicationName: String
     let bundleIdentifier: String?
+    let processID: Int32?
     let width: Int
     let height: Int
+
+    var cameraSource: CameraWindowSource? {
+        guard let bundleIdentifier, let processID else { return nil }
+        return CameraWindowSource(windowID: id, processID: processID, bundleIdentifier: bundleIdentifier)
+    }
 }
 
 struct NormalizedBlurMask: Equatable {
