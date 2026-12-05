@@ -136,11 +136,7 @@ struct MicrophoneMonitorControls: View {
                     }
                 }
                 Button(monitor.isRunning || monitor.isStarting ? "Stop listening" : "Listen to microphone") {
-                    if monitor.isRunning || monitor.isStarting {
-                        monitor.stop()
-                    } else {
-                        Task { await model.startMicrophoneMonitoring() }
-                    }
+                    model.performShortcut(.toggleMicrophoneMonitoring)
                 }
             }
             Picker("Listen on", selection: Binding(
@@ -158,12 +154,11 @@ struct MicrophoneMonitorControls: View {
             .disabled(monitor.isStarting)
             Slider(value: $monitor.volume, in: 0...1) { Text("Listening volume") }
                 .disabled(!monitor.isRunning)
-            Text(monitor.errorMessage ?? "Use headphones to avoid feedback. Listening stops when you leave Audio.")
+            Text(monitor.errorMessage ?? "Use headphones to avoid feedback. Stop listening here, from Screen Deck or with the assigned shortcut.")
                 .font(.system(size: 11))
                 .foregroundStyle(monitor.errorMessage == nil ? Color.secondary : Color.red)
         }
         .onAppear { monitor.refreshOutputDevices() }
-        .onDisappear { monitor.stop() }
     }
 }
 

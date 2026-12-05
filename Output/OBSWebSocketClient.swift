@@ -38,6 +38,9 @@ enum OBSMicrophoneChannelMode: String, CaseIterable, Identifiable {
 @MainActor
 final class OBSWebSocketClient: ObservableObject {
     @Published private(set) var isConnected = false
+    @Published private(set) var microphoneIsMuted: Bool?
+    @Published private(set) var isChangingMicrophoneMute = false
+    private static let managedMicrophoneName = "Screen Motion Lab Microphone"
     @Published private(set) var status = "Disconnected"
     @Published private(set) var obsVersion: String?
     @Published private(set) var scenes: [OBSScene] = []
@@ -303,6 +306,7 @@ final class OBSWebSocketClient: ObservableObject {
         session?.invalidateAndCancel()
         session = nil
         isConnected = false
+        microphoneIsMuted = nil
         obsVersion = nil
         scenes = []
         sceneItems = []
@@ -428,17 +432,29 @@ final class OBSWebSocketClient: ObservableObject {
         )
         if let microphoneDeviceUID {
             try await configureCoreAudioInput(
-                named: "Screen Motion Lab Microphone",
+                named: Self.managedMicrophoneName,
                 deviceUID: microphoneDeviceUID,
                 in: sceneName,
                 channelMode: microphoneChannelMode
             )
+            let state = try await request("GetInputMute", data: ["inputName": Self.managedMicrophoneName])
+            microphoneIsMuted = state["inputMuted"] as? Bool
         } else {
-            try await removeCoreAudioInput(named: "Screen Motion Lab Microphone")
+            try await removeCoreAudioInput(named: Self.managedMicrophoneName)
+            microphoneIsMuted = nil
         }
         try await refreshSceneItems(sceneName: sceneName)
         lastError = nil
         onDiagnostic?("OBS audio sources configured", microphoneDeviceUID == nil ? "System audio" : "System audio and microphone")
+    }
+
+    func toggleManagedMicrophoneMute() async throws {
+        guard isConnected else { throw OBSWebSocketError.disconnected }
+        guard microphoneIsMuted != nil, !isChangingMicrophoneMute else { return }
+        isChangingMicrophoneMute = true
+        defer { isChangingMicrophoneMute = false }
+        let response = try await request("ToggleInputMute", data: ["inputName": Self.managedMicrophoneName])
+        if let muted = response["inputMuted"] as? Bool { microphoneIsMuted = muted }
     }
 
     func setSystemAudioInputVolume(_ multiplier: Double) async throws {
@@ -605,6 +621,7 @@ final class OBSWebSocketClient: ObservableObject {
         } catch {
             guard connectionGeneration == generation else { return }
             isConnected = false
+            microphoneIsMuted = nil
             lastError = error.localizedDescription
             socket.cancel(with: .goingAway, reason: nil)
             self.socket = nil
@@ -664,6 +681,14 @@ final class OBSWebSocketClient: ObservableObject {
             let inputs = eventData["inputs"] as? [[String: Any]] ?? []
             systemAudioLevelDB = Self.levelDB(for: "Screen Motion Lab System Audio", in: inputs)
             microphoneLevelDB = Self.levelDB(for: "Screen Motion Lab Microphone", in: inputs)
+        case "InputMuteStateChanged":
+            if eventData["inputName"] as? String == Self.managedMicrophoneName {
+                microphoneIsMuted = eventData["inputMuted"] as? Bool
+            }
+        case "InputRemoved":
+            if eventData["inputName"] as? String == Self.managedMicrophoneName { microphoneIsMuted = nil }
+        case "InputNameChanged":
+            if eventData["oldInputName"] as? String == Self.managedMicrophoneName { microphoneIsMuted = nil }
         case "CurrentProgramSceneChanged":
             currentProgramScene = eventData["sceneName"] as? String
         case "SceneListChanged":
@@ -737,6 +762,7 @@ final class OBSWebSocketClient: ObservableObject {
 
     private func setError(_ message: String) {
         isConnected = false
+        microphoneIsMuted = nil
         status = "Connection failed"
         lastError = message
         receiveTask?.cancel()

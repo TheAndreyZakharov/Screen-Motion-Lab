@@ -17,6 +17,7 @@ private enum LabSection: String, CaseIterable {
     case integrations = "Integrations"
     case privacy = "Privacy"
     case hotkeys = "Hotkeys"
+    case screenDeck = "Screen Deck"
     case performance = "Performance"
     case diagnostics = "Diagnostics"
     case general = "General"
@@ -34,6 +35,7 @@ private enum LabSection: String, CaseIterable {
         case .integrations: "point.3.connected.trianglepath.dotted"
         case .privacy: "hand.raised.fill"
         case .hotkeys: "keyboard"
+        case .screenDeck: "square.grid.2x2"
         case .performance: "gauge.with.dots.needle.67percent"
         case .diagnostics: "waveform.path.ecg.rectangle"
         case .general: "gearshape"
@@ -372,6 +374,7 @@ struct DashboardView: View {
                             .appearance,
                             .privacy,
                             .hotkeys,
+                            .screenDeck,
                             .performance,
                             .diagnostics,
                             .general
@@ -1096,6 +1099,10 @@ struct DashboardView: View {
                 privacyPanel
             case .hotkeys:
                 hotkeyControls
+            case .screenDeck:
+                SettingsCard(title: "Deck buttons", subtitle: "Choose which actions appear and set their order.") {
+                    ScreenDeckSettings(model: model)
+                }
             case .performance:
                 performancePanel
             case .diagnostics:
@@ -2034,6 +2041,11 @@ struct DashboardView: View {
                         Button("Restart after granting access") { model.restartApplicationToApplyPermission() }
                             .buttonStyle(.bordered)
                     }
+                    Button(obsSystemAudioBridge.isMuted ? "Unmute app audio" : "Mute app audio",
+                           systemImage: obsSystemAudioBridge.isMuted ? "speaker.slash" : "speaker.wave.2") {
+                        model.performShortcut(.toggleBroadcastSystemAudioMute)
+                    }
+                    .buttonStyle(.bordered)
                     Button("Connection settings") { selection = .integrations }
                         .buttonStyle(.bordered)
                 }
@@ -2082,11 +2094,17 @@ struct DashboardView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 obsAudioLevelMeter(
-                    obsClient.isConnected ? obsClient.systemAudioLevelDB : obsSystemAudioBridge.systemAudioLevelDB,
+                    obsSystemAudioBridge.isMuted ? -60
+                        : obsClient.isConnected ? obsClient.systemAudioLevelDB : obsSystemAudioBridge.systemAudioLevelDB,
                     connected: obsSystemAudioBridge.isActive
                 )
             }
             SettingsCard(title: "Microphone", subtitle: "A separate OBS audio source with its own volume and channel routing.") {
+                Button(obsClient.microphoneIsMuted == true ? "Unmute broadcast microphone" : "Mute broadcast microphone",
+                       systemImage: obsClient.microphoneIsMuted == true ? "mic.slash" : "mic") {
+                    model.performShortcut(.toggleBroadcastMicrophoneMute)
+                }
+                .disabled(!model.canMuteBroadcastMicrophone || obsClient.isChangingMicrophoneMute)
                 Toggle("Add microphone automatically to OBS", isOn: Binding(
                     get: { obsSystemAudioBridge.includesMicrophone },
                     set: { enabled in Task { await model.setOBSIncludesMicrophone(enabled) } }
@@ -2135,7 +2153,7 @@ struct DashboardView: View {
                 }
                 .disabled(!obsSystemAudioBridge.includesMicrophone || !obsClient.isConnected)
                 .opacity(obsSystemAudioBridge.includesMicrophone && obsClient.isConnected ? 1 : 0.42)
-                obsAudioLevelMeter(obsClient.microphoneLevelDB, connected: obsClient.isConnected && obsSystemAudioBridge.isActive && obsSystemAudioBridge.includesMicrophone)
+                obsAudioLevelMeter(obsClient.microphoneIsMuted == true ? -60 : obsClient.microphoneLevelDB, connected: obsClient.isConnected && obsSystemAudioBridge.isActive && obsSystemAudioBridge.includesMicrophone)
                 Text(obsClient.isConnected
                      ? "The microphone is a separate OBS source. macOS may request microphone access."
                      : "In direct mode, add your microphone as another Audio Input Capture in OBS. To fix sound in one ear, use OBS Audio Mixer → Advanced Audio Properties → Downmix to Mono. Its volume is adjusted in OBS.")
@@ -3128,6 +3146,7 @@ struct DashboardView: View {
         case .integrations: "Place chat, donation and other browser sources on the output"
         case .privacy: "Protect private windows and sensitive contexts"
         case .hotkeys: "Assign and validate global keyboard shortcuts"
+        case .screenDeck: "Configure a floating panel for your shortcuts"
         case .performance: "Monitor frame rate, latency and resource use"
         case .diagnostics: "Inspect and export recent local events"
         case .general: "Set launch and capture behavior"

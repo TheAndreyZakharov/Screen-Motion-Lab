@@ -519,6 +519,10 @@ private struct MenuBarControls: View {
                 Label("Profile: \(selectedProfileName)", systemImage: "square.stack.3d.up")
             }
 
+            Button("Open Screen Deck", systemImage: "square.grid.2x2") {
+                model.openScreenDeck()
+            }
+
             Button {
                 openWindow(id: "live-preview")
             } label: {

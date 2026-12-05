@@ -23,6 +23,7 @@ private final class AudioTapMeterState: @unchecked Sendable {
 @MainActor
 final class OBSSystemAudioBridge: ObservableObject {
     @Published private(set) var isActive = false
+    @Published private(set) var isMuted = false
     private(set) var hasError = false
     @Published private(set) var status = "System audio for OBS is off"
     @Published private(set) var deviceUID: String?
@@ -37,6 +38,7 @@ final class OBSSystemAudioBridge: ObservableObject {
     private static let hasManagedOBSInputsKey = "obs.audio.hasManagedInputs"
 
     private var tapID: AudioObjectID?
+    private var liveTapDescription: CATapDescription?
     private var aggregateDeviceID: AudioObjectID?
     private var aggregateIOProcID: AudioDeviceIOProcID?
     private var excludedProcessObjectIDs = Set<AudioObjectID>()
@@ -84,9 +86,10 @@ final class OBSSystemAudioBridge: ObservableObject {
         description.muteBehavior = .unmuted
 
         var createdTap = AudioObjectID(kAudioObjectUnknown)
-        let tapStatus = AudioHardwareCreateProcessTap(description, &createdTap)
+        let tapStatus = AudioHardwareCreateProcessTap(isMuted ? Self.silentDescription(matching: description) : description, &createdTap)
         guard tapStatus == noErr else { throw BridgeError.coreAudio("Could not create the system audio tap", tapStatus) }
         tapID = createdTap
+        liveTapDescription = description
         excludedProcessObjectIDs = processObjectIDs
 
         let tap = AudioHardwareTap(id: createdTap)
@@ -153,11 +156,45 @@ final class OBSSystemAudioBridge: ObservableObject {
         meterRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                self.systemAudioLevelDB = self.meterState.get()
+                let level = self.isMuted ? -60 : self.meterState.get()
+                if self.systemAudioLevelDB != level { self.systemAudioLevelDB = level }
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
             }
         }
         return uid
+    }
+
+    func setMuted(_ muted: Bool) throws {
+        guard isMuted != muted else { return }
+        if let tapID, let liveTapDescription {
+            let description = muted ? Self.silentDescription(matching: liveTapDescription) : liveTapDescription
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyDescription,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var value = Unmanaged.passUnretained(description).toOpaque()
+            let result = withExtendedLifetime(description) {
+                AudioObjectSetPropertyData(tapID, &address, 0, nil,
+                                           UInt32(MemoryLayout.size(ofValue: value)), &value)
+            }
+            guard result == noErr else {
+                throw BridgeError.coreAudio("Could not change the system audio mute state", result)
+            }
+        }
+        isMuted = muted
+        meterState.set(-60)
+        systemAudioLevelDB = -60
+    }
+
+    private static func silentDescription(matching live: CATapDescription) -> CATapDescription {
+        // An inclusive tap with no processes produces silence while the OBS device stays attached.
+        let silent = CATapDescription(stereoMixdownOfProcesses: [])
+        silent.uuid = live.uuid
+        silent.name = live.name
+        silent.isPrivate = live.isPrivate
+        silent.muteBehavior = .unmuted
+        return silent
     }
 
     func stop() {
@@ -230,6 +267,7 @@ final class OBSSystemAudioBridge: ObservableObject {
         guard let tapID else { return }
         _ = AudioHardwareDestroyProcessTap(tapID)
         self.tapID = nil
+        liveTapDescription = nil
     }
 
     private static func processObjectID(for processID: pid_t) -> AudioObjectID? {

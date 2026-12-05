@@ -33,6 +33,9 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
     case toggleWebcam
     case toggleWebcamBlur
     case saveReplay
+    case toggleMicrophoneMonitoring
+    case toggleBroadcastMicrophoneMute
+    case toggleBroadcastSystemAudioMute
 
     var id: String { rawValue }
     var title: String {
@@ -60,6 +63,9 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
         case .toggleWebcam: "Toggle webcam"
         case .toggleWebcamBlur: "Toggle webcam blur"
         case .saveReplay: "Save replay clip"
+        case .toggleMicrophoneMonitoring: "Listen to microphone"
+        case .toggleBroadcastMicrophoneMute: "Mute broadcast microphone"
+        case .toggleBroadcastSystemAudioMute: "Mute broadcast app audio"
         }
     }
 }
@@ -124,7 +130,10 @@ struct GlobalShortcut: Codable, Equatable, Identifiable {
         .init(action: .toggleEntireFrameBlur, keyCode: 14, modifiers: ShortcutModifier.standard),
         .init(action: .toggleWebcam, keyCode: 47, modifiers: ShortcutModifier.standard),
         .init(action: .toggleWebcamBlur, keyCode: 43, modifiers: ShortcutModifier.standard),
-        .init(action: .saveReplay, keyCode: 7, modifiers: ShortcutModifier.standard, isEnabled: false)
+        .init(action: .saveReplay, keyCode: 7, modifiers: ShortcutModifier.standard, isEnabled: false),
+        .init(action: .toggleMicrophoneMonitoring, keyCode: UInt32(kVK_F16), modifiers: 0, isEnabled: false),
+        .init(action: .toggleBroadcastMicrophoneMute, keyCode: UInt32(kVK_F17), modifiers: 0, isEnabled: false),
+        .init(action: .toggleBroadcastSystemAudioMute, keyCode: UInt32(kVK_F18), modifiers: 0, isEnabled: false)
     ]
 }
 
@@ -415,6 +424,7 @@ final class AppModel: ObservableObject {
     let outputFrameBuffer = CapturedFrameBuffer()
     let liveOverlaySources = LiveOverlaySources()
     let microphoneMonitor = MicrophoneMonitor()
+    private let screenDeckPanel = ScreenDeckPanelController()
     private(set) lazy var replayBuffer = ReplayBuffer(frames: outputFrameBuffer)
     let configurationStore: ConfigurationStore
     let obsWebSocketClient: OBSWebSocketClient
@@ -577,6 +587,7 @@ final class AppModel: ObservableObject {
     }
 
     private func performShutdown() async {
+        screenDeckPanel.close()
         microphoneMonitor.stop()
         await replayBuffer.shutdown()
         screenPermissionRecheckTask?.cancel()
@@ -1350,8 +1361,47 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func openScreenDeck() {
+        guard !isShuttingDown else { return }
+        screenDeckPanel.show(model: self)
+    }
+
     func startMicrophoneMonitoring() async {
+        guard !isShuttingDown else { return }
         await microphoneMonitor.start(deviceUID: configurationStore.scene.microphoneDeviceID)
+    }
+
+    var canMuteBroadcastMicrophone: Bool {
+        outputsSystemAudioToOBS && obsSystemAudioBridge.includesMicrophone
+            && obsWebSocketClient.isConnected && obsWebSocketClient.microphoneIsMuted != nil
+    }
+
+    func toggleBroadcastMicrophoneMute() {
+        guard canMuteBroadcastMicrophone else {
+            recordDiagnostic("Microphone mute unavailable", details: "Connect OBS and add the managed microphone source.")
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self, !self.isShuttingDown, self.canMuteBroadcastMicrophone else { return }
+            do {
+                try await self.obsWebSocketClient.toggleManagedMicrophoneMute()
+            } catch {
+                self.obsSystemAudioBridge.report("Could not mute or unmute the OBS microphone: \(error.localizedDescription)", isError: true)
+                self.errorMessage = error.localizedDescription
+                self.recordDiagnostic("Broadcast microphone mute failed", details: error.localizedDescription)
+            }
+        }
+    }
+
+    func toggleBroadcastSystemAudioMute() {
+        guard !isShuttingDown else { return }
+        do {
+            try obsSystemAudioBridge.setMuted(!obsSystemAudioBridge.isMuted)
+        } catch {
+            obsSystemAudioBridge.report(error.localizedDescription, isError: true)
+            errorMessage = error.localizedDescription
+            recordDiagnostic("Broadcast app audio mute failed", details: error.localizedDescription)
+        }
     }
 
     private func startPerformanceMonitoring() {
@@ -2690,7 +2740,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func performShortcut(_ action: ShortcutAction) {
+    func performShortcut(_ action: ShortcutAction) {
         guard !isShuttingDown else { return }
         switch action {
         case .startCapture:
@@ -2753,6 +2803,16 @@ final class AppModel: ObservableObject {
             configurationStore.scene.webcam.isBlurred.toggle()
         case .saveReplay:
             Task { await replayBuffer.save() }
+        case .toggleMicrophoneMonitoring:
+            if microphoneMonitor.isStarting || microphoneMonitor.isRunning {
+                microphoneMonitor.stop()
+            } else {
+                Task { await startMicrophoneMonitoring() }
+            }
+        case .toggleBroadcastMicrophoneMute:
+            toggleBroadcastMicrophoneMute()
+        case .toggleBroadcastSystemAudioMute:
+            toggleBroadcastSystemAudioMute()
         }
     }
 
