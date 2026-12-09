@@ -2175,7 +2175,7 @@ struct DashboardView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if !obsClient.isConnected {
-                    Text("Without WebSocket: in OBS add Audio Input Capture, choose Screen Motion Lab System Audio, and adjust its mixer fader there. Syphon carries video only.")
+                    Text("Without WebSocket: in OBS add Audio Input Capture, choose \(obsSystemAudioBridge.publishedDeviceName), and adjust its mixer fader there. Syphon carries video only.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

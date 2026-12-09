@@ -507,12 +507,8 @@ final class AppModel: ObservableObject {
     private var obsSystemAudioRecoveryTask: Task<Void, Never>?
     private var obsSystemAudioVolumeTask: Task<Void, Never>?
     private var obsMicrophoneVolumeTask: Task<Void, Never>?
-    private var obsSystemAudioTapRefreshTask: Task<Void, Never>?
-    private var obsSystemAudioRecoveryIsRunning = false
     private var isConfiguringSystemAudioForOBS = false
     private var needsOBSSystemAudioRefreshAfterConfiguration = false
-    private var needsOBSSystemAudioTapRefreshAfterConfiguration = false
-    private var shouldStopOBSAudioAfterConfiguration = false
     private var shouldRemoveOBSAudioInputsOnReconnect = false
     private let audioHardwareListenerQueue = DispatchQueue(label: "com.screenmotionlab.audio-hardware-events", qos: .utility)
     private var audioHardwareListenerRegistrations: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
@@ -633,8 +629,6 @@ final class AppModel: ObservableObject {
         obsSystemAudioVolumeTask = nil
         obsMicrophoneVolumeTask?.cancel()
         obsMicrophoneVolumeTask = nil
-        obsSystemAudioTapRefreshTask?.cancel()
-        obsSystemAudioTapRefreshTask = nil
         performanceMonitoringTask?.cancel()
         performanceMonitoringTask = nil
         memoryPressureSource?.cancel()
@@ -704,9 +698,7 @@ final class AppModel: ObservableObject {
         isDisplayCaptureSource = false
         sourceDisplayID = nil
 
-        shouldStopOBSAudioAfterConfiguration = false
         needsOBSSystemAudioRefreshAfterConfiguration = false
-        needsOBSSystemAudioTapRefreshAfterConfiguration = false
         obsWebSocketClient.disconnect()
         obsSystemAudioBridge.stop()
         frameBuffer.clear()
@@ -722,46 +714,70 @@ final class AppModel: ObservableObject {
             needsOBSSystemAudioRefreshAfterConfiguration = true
             return
         }
-        guard !obsSystemAudioRecoveryIsRunning else {
-            needsOBSSystemAudioRefreshAfterConfiguration = true
-            return
-        }
-        if !obsWebSocketClient.isConnected {
-            do {
-                _ = try obsSystemAudioBridge.start()
-                obsSystemAudioBridge.report("Local audio device is ready. In OBS, add Audio Input Capture and select Screen Motion Lab System Audio.")
-            } catch {
-                obsSystemAudioBridge.report("Local audio device could not start: \(error.localizedDescription)", isError: true)
-            }
-            return
-        }
         isConfiguringSystemAudioForOBS = true
-        defer {
-            isConfiguringSystemAudioForOBS = false
-            if shouldStopOBSAudioAfterConfiguration {
-                shouldStopOBSAudioAfterConfiguration = false
-                needsOBSSystemAudioRefreshAfterConfiguration = false
-                needsOBSSystemAudioTapRefreshAfterConfiguration = false
-                Task { @MainActor [weak self] in await self?.stopSystemAudioForOBS() }
-            } else if needsOBSSystemAudioTapRefreshAfterConfiguration {
-                needsOBSSystemAudioTapRefreshAfterConfiguration = false
-                needsOBSSystemAudioRefreshAfterConfiguration = false
-                scheduleOBSSystemAudioTapRefresh()
-            } else if needsOBSSystemAudioRefreshAfterConfiguration {
-                needsOBSSystemAudioRefreshAfterConfiguration = false
-                scheduleOBSSystemAudioRecovery()
-            }
-        }
+        defer { finishOBSAudioConfiguration(reconcilingDisabledOutput: true) }
+
         do {
-            let deviceUID = try obsSystemAudioBridge.start()
+            let deviceUID = try await prepareOBSAudioDevice()
+            guard outputsSystemAudioToOBS, !isShuttingDown, !Task.isCancelled else { return }
+            guard obsWebSocketClient.isConnected else {
+                obsSystemAudioBridge.report("Local audio device is ready. In OBS, add Audio Input Capture and select \(obsSystemAudioBridge.publishedDeviceName).")
+                return
+            }
             obsSystemAudioBridge.markManagedOBSInputsExist(true)
             try await syncOBSAudioInputs(systemDeviceUID: deviceUID)
+            guard outputsSystemAudioToOBS, !isShuttingDown, !Task.isCancelled else { return }
             shouldRemoveOBSAudioInputsOnReconnect = false
             obsSystemAudioBridge.report(obsSystemAudioBridge.includesMicrophone
                 ? "System audio and the selected microphone are routed to the selected OBS scene."
                 : "System audio is routed to the selected OBS scene.")
+        } catch is CancellationError {
+            return
         } catch {
+            guard outputsSystemAudioToOBS, !isShuttingDown else { return }
             obsSystemAudioBridge.report("OBS system audio setup failed: \(error.localizedDescription)", isError: true)
+            recordDiagnostic("OBS system audio setup failed", details: error.localizedDescription)
+        }
+    }
+
+    private func prepareOBSAudioDevice() async throws -> String {
+        if obsSystemAudioBridge.isActive {
+            if obsSystemAudioBridge.needsDeviceRestart {
+                obsSystemAudioBridge.stop()
+            } else {
+                do {
+                    try obsSystemAudioBridge.refreshProcessExclusions()
+                } catch {
+                    recordDiagnostic("OBS system audio exclusions could not be updated", details: error.localizedDescription)
+                    obsSystemAudioBridge.stop()
+                }
+            }
+        }
+
+        for delay in [UInt64(350_000_000), 800_000_000] {
+            try Task.checkCancellation()
+            guard outputsSystemAudioToOBS, !isShuttingDown else { throw CancellationError() }
+            do {
+                return try obsSystemAudioBridge.start()
+            } catch {
+                obsSystemAudioBridge.report("Retrying the local system audio device…")
+                recordDiagnostic("OBS system audio device retry", details: error.localizedDescription)
+                try await Task.sleep(nanoseconds: delay)
+            }
+        }
+        guard outputsSystemAudioToOBS, !isShuttingDown else { throw CancellationError() }
+        return try obsSystemAudioBridge.start()
+    }
+
+    private func finishOBSAudioConfiguration(reconcilingDisabledOutput: Bool) {
+        isConfiguringSystemAudioForOBS = false
+        let refresh = needsOBSSystemAudioRefreshAfterConfiguration
+        needsOBSSystemAudioRefreshAfterConfiguration = false
+        guard !isShuttingDown else { return }
+        if !outputsSystemAudioToOBS, reconcilingDisabledOutput {
+            Task { await stopSystemAudioForOBS() }
+        } else if outputsSystemAudioToOBS, refresh || !reconcilingDisabledOutput {
+            Task { await configureSystemAudioForOBS() }
         }
     }
 
@@ -773,7 +789,7 @@ final class AppModel: ObservableObject {
 
     func setOBSSystemAudioOutputEnabled(_ enabled: Bool) {
         guard outputsSystemAudioToOBS != enabled else {
-            if enabled, obsWebSocketClient.isConnected, !obsSystemAudioBridge.isActive {
+            if enabled, !obsSystemAudioBridge.isActive {
                 Task { await configureSystemAudioForOBS() }
             }
             return
@@ -859,49 +875,26 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func cleanupOBSAudioInputsAfterRecoveryFailure() async {
-        guard obsSystemAudioBridge.hasManagedOBSInputs else { return }
-        guard obsWebSocketClient.isConnected else {
-            shouldRemoveOBSAudioInputsOnReconnect = true
-            return
-        }
-        do {
-            try await obsWebSocketClient.removeScreenMotionAudioInputs()
-            obsSystemAudioBridge.markManagedOBSInputsExist(false)
-            shouldRemoveOBSAudioInputsOnReconnect = false
-        } catch {
-            shouldRemoveOBSAudioInputsOnReconnect = true
-            recordDiagnostic("OBS audio source cleanup deferred", details: error.localizedDescription)
-        }
-    }
-
     func stopSystemAudioForOBS() async {
-        if isConfiguringSystemAudioForOBS || obsSystemAudioRecoveryIsRunning {
-            shouldStopOBSAudioAfterConfiguration = true
-            obsSystemAudioRecoveryTask?.cancel()
-            obsSystemAudioTapRefreshTask?.cancel()
-            obsSystemAudioBridge.report("Stopping the audio route after the OBS source update completes…")
-            return
-        }
+        guard !isShuttingDown, !outputsSystemAudioToOBS else { return }
         obsSystemAudioRecoveryTask?.cancel()
         obsSystemAudioRecoveryTask = nil
-        obsSystemAudioTapRefreshTask?.cancel()
-        obsSystemAudioTapRefreshTask = nil
-        needsOBSSystemAudioRefreshAfterConfiguration = false
-        needsOBSSystemAudioTapRefreshAfterConfiguration = false
+        guard !isConfiguringSystemAudioForOBS else { return }
+        isConfiguringSystemAudioForOBS = true
+        defer { finishOBSAudioConfiguration(reconcilingDisabledOutput: false) }
         var removalError: String?
-        if obsWebSocketClient.isConnected {
+        if obsSystemAudioBridge.hasManagedOBSInputs, obsWebSocketClient.isConnected {
             do {
                 try await obsWebSocketClient.removeScreenMotionAudioInputs()
                 obsSystemAudioBridge.markManagedOBSInputsExist(false)
             } catch {
                 removalError = error.localizedDescription
             }
-        } else {
+        } else if obsSystemAudioBridge.hasManagedOBSInputs {
             removalError = "OBS is disconnected; cleanup will retry when it reconnects."
         }
         shouldRemoveOBSAudioInputsOnReconnect = removalError != nil
-        obsSystemAudioBridge.stop()
+        if !outputsSystemAudioToOBS { obsSystemAudioBridge.stop() }
         if let removalError {
             obsSystemAudioBridge.report("The local audio route stopped, but OBS could not remove its sources: \(removalError)", isError: true)
         } else {
@@ -954,38 +947,19 @@ final class AppModel: ObservableObject {
         shortcuts = shortcutSettings.shortcuts
         lastAppliedCaptureSettings = configurationStore.scene
         recordDiagnostic("Application started")
+        obsSystemAudioBridge.onAudioStalled = { [weak self] in
+            self?.scheduleOBSSystemAudioRecovery()
+        }
         obsWebSocketClient.onDiagnostic = { [weak self] event, details in
             guard let self, !self.isShuttingDown else { return }
             self.recordDiagnostic(event, details: details)
             guard event == "OBS WebSocket connected" || event == "OBS WebSocket reconnected" else { return }
             Task { @MainActor [weak self] in
                 guard let self, !self.isShuttingDown else { return }
-                if self.shouldRemoveOBSAudioInputsOnReconnect
-                    || (!self.obsSystemAudioBridge.isActive && self.obsSystemAudioBridge.hasManagedOBSInputs) {
-                    do {
-                        try await self.obsWebSocketClient.removeScreenMotionAudioInputs()
-                        guard !self.isShuttingDown else { return }
-                        self.shouldRemoveOBSAudioInputsOnReconnect = false
-                        self.obsSystemAudioBridge.markManagedOBSInputsExist(false)
-                        self.obsSystemAudioBridge.report("The local route is stopped; stale OBS audio sources were removed.")
-                    } catch {
-                        self.obsSystemAudioBridge.report("OBS audio source cleanup is still pending: \(error.localizedDescription)", isError: true)
-                    }
-                }
-                guard self.outputsSystemAudioToOBS else { return }
-                if !self.obsSystemAudioBridge.isActive {
+                if self.outputsSystemAudioToOBS {
                     await self.configureSystemAudioForOBS()
-                    return
-                }
-                guard let deviceUID = self.obsSystemAudioBridge.deviceUID else { return }
-                do {
-                    try await self.syncOBSAudioInputs(systemDeviceUID: deviceUID)
-                    guard !self.isShuttingDown else { return }
-                    self.obsSystemAudioBridge.report("OBS audio sources were restored in the selected scene.")
-                    self.recordDiagnostic("OBS system audio source restored")
-                } catch {
-                    self.obsSystemAudioBridge.report("OBS reconnected, but its audio sources could not be restored: \(error.localizedDescription)", isError: true)
-                    self.recordDiagnostic("OBS audio source recovery failed", details: error.localizedDescription)
+                } else if self.shouldRemoveOBSAudioInputsOnReconnect || self.obsSystemAudioBridge.hasManagedOBSInputs {
+                    await self.stopSystemAudioForOBS()
                 }
             }
         }
@@ -1173,7 +1147,7 @@ final class AppModel: ObservableObject {
                   application.bundleIdentifier == "com.obsproject.obs-studio" else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.scheduleOBSSystemAudioTapRefresh()
+                self.scheduleOBSSystemAudioRecovery()
                 if self.outputsSystemAudioToOBS,
                    !self.obsWebSocketClient.isConnected,
                    self.obsWebSocketClient.localOBSWebSocketServerIsEnabled {
@@ -3281,7 +3255,8 @@ final class AppModel: ObservableObject {
             kAudioHardwarePropertyDevices,
             kAudioHardwarePropertyDefaultInputDevice,
             kAudioHardwarePropertyDefaultOutputDevice,
-            kAudioHardwarePropertyProcessObjectList
+            kAudioHardwarePropertyProcessObjectList,
+            kAudioHardwarePropertyServiceRestarted
         ].map { selector in
             AudioObjectPropertyAddress(
                 mSelector: selector,
@@ -3296,14 +3271,16 @@ final class AppModel: ObservableObject {
                     if address.mSelector == kAudioHardwarePropertyProcessObjectList {
                         if self.obsSystemAudioBridge.isActive,
                            self.obsSystemAudioBridge.needsProcessExclusionRefresh() {
-                            self.scheduleOBSSystemAudioTapRefresh()
+                            self.scheduleOBSSystemAudioRecovery()
                         }
                     } else {
                         if address.mSelector == kAudioHardwarePropertyDevices {
                             self.microphoneMonitor.refreshOutputDevices()
                         }
                         self.scheduleAudioRouteRefresh()
-                        self.scheduleOBSSystemAudioRecovery()
+                        if address.mSelector != kAudioHardwarePropertyDevices || self.obsSystemAudioBridge.isActive {
+                            self.scheduleOBSSystemAudioRecovery()
+                        }
                     }
                 }
             }
@@ -3324,137 +3301,29 @@ final class AppModel: ObservableObject {
     }
 
     private func scheduleOBSSystemAudioRecovery() {
-        guard !isShuttingDown, obsSystemAudioBridge.isActive else { return }
-        if isConfiguringSystemAudioForOBS {
-            needsOBSSystemAudioRefreshAfterConfiguration = true
-            return
-        }
-        guard !obsSystemAudioRecoveryIsRunning else { return }
+        guard !isShuttingDown, outputsSystemAudioToOBS else { return }
         obsSystemAudioRecoveryTask?.cancel()
         obsSystemAudioRecoveryTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 600_000_000) } catch { return }
-            guard let self,
-                  !Task.isCancelled,
-                  self.obsSystemAudioBridge.isActive else { return }
-
-            self.obsSystemAudioRecoveryIsRunning = true
-            defer {
-                self.obsSystemAudioRecoveryIsRunning = false
-                self.obsSystemAudioRecoveryTask = nil
-                if self.shouldStopOBSAudioAfterConfiguration {
-                    self.shouldStopOBSAudioAfterConfiguration = false
-                    self.needsOBSSystemAudioRefreshAfterConfiguration = false
-                    self.needsOBSSystemAudioTapRefreshAfterConfiguration = false
-                    Task { @MainActor [weak self] in await self?.stopSystemAudioForOBS() }
-                } else if self.needsOBSSystemAudioTapRefreshAfterConfiguration {
-                    self.needsOBSSystemAudioTapRefreshAfterConfiguration = false
-                    self.needsOBSSystemAudioRefreshAfterConfiguration = false
-                    self.scheduleOBSSystemAudioTapRefresh()
-                } else if self.needsOBSSystemAudioRefreshAfterConfiguration {
-                    self.needsOBSSystemAudioRefreshAfterConfiguration = false
-                    self.scheduleOBSSystemAudioRecovery()
-                }
-            }
-            if self.obsSystemAudioBridge.isPublishedDeviceAvailable(),
-               let deviceUID = self.obsSystemAudioBridge.deviceUID {
-                guard self.obsWebSocketClient.isConnected else { return }
-                do {
-                    try await self.syncOBSAudioInputs(systemDeviceUID: deviceUID)
-                    guard !Task.isCancelled else { return }
-                    self.obsSystemAudioBridge.report("OBS audio sources were refreshed after an audio-device change.")
-                    self.recordDiagnostic("OBS audio routes refreshed")
-                } catch {
-                    self.obsSystemAudioBridge.report("OBS audio route refresh failed: \(error.localizedDescription)", isError: true)
-                    self.recordDiagnostic("OBS audio route refresh failed", details: error.localizedDescription)
+            guard let self, !self.isShuttingDown, self.outputsSystemAudioToOBS,
+                  !Task.isCancelled else { return }
+            self.obsSystemAudioRecoveryTask = nil
+            guard !self.isConfiguringSystemAudioForOBS else {
+                if self.obsSystemAudioBridge.isActive, self.obsSystemAudioBridge.needsDeviceRestart {
+                    self.needsOBSSystemAudioRefreshAfterConfiguration = true
                 }
                 return
             }
-
-            self.obsSystemAudioBridge.report("The OBS audio device disappeared; restoring it…")
-            self.recordDiagnostic("OBS system audio recovery started")
-            self.obsSystemAudioBridge.stop()
-            for attempt in 0 ..< 3 {
-                guard !Task.isCancelled else { return }
+            if self.obsSystemAudioBridge.isActive, !self.obsSystemAudioBridge.needsDeviceRestart {
                 do {
-                    let deviceUID = try self.obsSystemAudioBridge.start()
-                    if self.obsWebSocketClient.isConnected {
-                        try await self.syncOBSAudioInputs(systemDeviceUID: deviceUID)
-                    }
-                    guard !Task.isCancelled else { return }
-                    self.obsSystemAudioBridge.report("System audio was restored for OBS.")
-                    self.recordDiagnostic("OBS system audio recovered", details: "Attempt \(attempt + 1)")
+                    try self.obsSystemAudioBridge.refreshProcessExclusions()
                     return
                 } catch {
-                    self.obsSystemAudioBridge.report("Restoring OBS system audio (attempt \(attempt + 1) of 3): \(error.localizedDescription)")
-                    self.recordDiagnostic("OBS system audio recovery attempt failed", details: error.localizedDescription)
-                    guard attempt < 2 else { break }
-                    do { try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 700_000_000) } catch { return }
+                    self.recordDiagnostic("OBS system audio exclusions could not be updated", details: error.localizedDescription)
+                    self.obsSystemAudioBridge.stop()
                 }
             }
-            await self.cleanupOBSAudioInputsAfterRecoveryFailure()
-            self.obsSystemAudioBridge.report("OBS system audio could not be restored. Use Send system audio to OBS to retry.", isError: true)
-        }
-    }
-
-    private func scheduleOBSSystemAudioTapRefresh() {
-        guard !isShuttingDown, obsSystemAudioBridge.isActive else { return }
-        if obsSystemAudioTapRefreshTask != nil {
-            needsOBSSystemAudioTapRefreshAfterConfiguration = true
-            return
-        }
-        obsSystemAudioTapRefreshTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
-            guard let self,
-                  !Task.isCancelled,
-                  self.obsSystemAudioBridge.isActive else { return }
-            guard !self.isConfiguringSystemAudioForOBS,
-                  !self.obsSystemAudioRecoveryIsRunning else {
-                self.needsOBSSystemAudioTapRefreshAfterConfiguration = true
-                self.obsSystemAudioTapRefreshTask = nil
-                return
-            }
-
-            self.obsSystemAudioRecoveryIsRunning = true
-            defer {
-                self.obsSystemAudioRecoveryIsRunning = false
-                self.obsSystemAudioTapRefreshTask = nil
-                if self.shouldStopOBSAudioAfterConfiguration {
-                    self.shouldStopOBSAudioAfterConfiguration = false
-                    self.needsOBSSystemAudioRefreshAfterConfiguration = false
-                    self.needsOBSSystemAudioTapRefreshAfterConfiguration = false
-                    Task { @MainActor [weak self] in await self?.stopSystemAudioForOBS() }
-                } else if self.needsOBSSystemAudioTapRefreshAfterConfiguration {
-                    self.needsOBSSystemAudioTapRefreshAfterConfiguration = false
-                    self.needsOBSSystemAudioRefreshAfterConfiguration = false
-                    self.scheduleOBSSystemAudioTapRefresh()
-                } else if self.needsOBSSystemAudioRefreshAfterConfiguration {
-                    self.needsOBSSystemAudioRefreshAfterConfiguration = false
-                    self.scheduleOBSSystemAudioRecovery()
-                }
-            }
-            self.obsSystemAudioBridge.report("Refreshing the system audio exclusion for OBS…")
-            self.recordDiagnostic("OBS audio exclusion refresh started")
-            self.obsSystemAudioBridge.stop()
-            for attempt in 0 ..< 3 {
-                guard !Task.isCancelled else { return }
-                do {
-                    let deviceUID = try self.obsSystemAudioBridge.start()
-                    if self.obsWebSocketClient.isConnected {
-                        try await self.syncOBSAudioInputs(systemDeviceUID: deviceUID)
-                    }
-                    guard !Task.isCancelled else { return }
-                    self.obsSystemAudioBridge.report("System audio is routed to OBS with current process exclusions.")
-                    self.recordDiagnostic("OBS audio exclusion refreshed", details: "Attempt \(attempt + 1)")
-                    return
-                } catch {
-                    self.obsSystemAudioBridge.report("Refreshing the OBS audio exclusion (attempt \(attempt + 1) of 3): \(error.localizedDescription)")
-                    self.recordDiagnostic("OBS audio exclusion refresh failed", details: error.localizedDescription)
-                    guard attempt < 2 else { break }
-                    do { try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 700_000_000) } catch { return }
-                }
-            }
-            await self.cleanupOBSAudioInputsAfterRecoveryFailure()
-            self.obsSystemAudioBridge.report("The system audio exclusion could not be refreshed. Use Send system audio to OBS to retry.", isError: true)
+            await self.configureSystemAudioForOBS()
         }
     }
 
@@ -4937,7 +4806,6 @@ final class AppModel: ObservableObject {
         virtualCameraRecoveryTask?.cancel()
         audioRouteRefreshTask?.cancel()
         obsSystemAudioRecoveryTask?.cancel()
-        obsSystemAudioTapRefreshTask?.cancel()
         wakeRecoveryTask?.cancel()
         captureRecoveryTask?.cancel()
         mouseClickMonitor?.stop()
