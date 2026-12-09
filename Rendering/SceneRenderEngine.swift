@@ -27,6 +27,7 @@ final class SceneRenderEngine {
         var privacyProtectionAvailable: Bool
         var emergencyPrivacyShieldActive: Bool
         var privacyCovers: Set<PrivacyCoverTarget> = []
+        var outputStopped = false
         var cursorState: CursorRenderState
         var backgroundTexture: MTLTexture?
         var cursorImageTexture: MTLTexture?
@@ -278,11 +279,12 @@ final class SceneRenderEngine {
                 self.frozenCameraPose = nil
                 self.frozenCursorState = nil
                 self.parameters.revision &+= 1
+                let outputStopped = self.parameters.outputStopped
                 self.lock.unlock()
-                if !snapshot.sourceUnavailable || !self.outputFrames.latest.isSourcePlaceholder {
+                if !outputStopped && (!snapshot.sourceUnavailable || !self.outputFrames.latest.isSourcePlaceholder) {
                     self.outputFrames.clear()
                 }
-                if snapshot.sourceUnavailable {
+                if snapshot.sourceUnavailable || outputStopped {
                     self.scheduleRender()
                 } else {
                     self.releaseInactiveResources(afterEpoch: snapshot.epoch)
@@ -380,6 +382,7 @@ final class SceneRenderEngine {
             privacyProtectionAvailable: privacyProtectionAvailable,
             emergencyPrivacyShieldActive: parameters.emergencyPrivacyShieldActive,
             privacyCovers: parameters.privacyCovers,
+            outputStopped: parameters.outputStopped,
             cursorState: parameters.cursorState,
             backgroundTexture: backgroundImageChanged ? nil : parameters.backgroundTexture,
             cursorImageTexture: cursorImageChanged ? nil : parameters.cursorImageTexture,
@@ -444,6 +447,19 @@ final class SceneRenderEngine {
         let changed = lock.withLock {
             guard parameters.privacyCovers != covers else { return false }
             parameters.privacyCovers = covers
+            parameters.revision &+= 1
+            return true
+        }
+        if changed {
+            outputFrames.clear()
+            scheduleRender()
+        }
+    }
+
+    func setOutputStopped(_ stopped: Bool) {
+        let changed = lock.withLock {
+            guard parameters.outputStopped != stopped else { return false }
+            parameters.outputStopped = stopped
             parameters.revision &+= 1
             return true
         }
@@ -656,7 +672,8 @@ final class SceneRenderEngine {
             let source = frozenSource ?? snapshot.pixelBuffer
             let covers = currentParameters.privacyCovers
             let mainCover = currentParameters.scene.webcamOnly ? PrivacyCoverTarget.cameras : .screen
-            if source != nil || snapshot.sourceUnavailable || (activeCapture && (covers.contains(.output) || covers.contains(mainCover))) {
+            if currentParameters.outputStopped || source != nil || snapshot.sourceUnavailable
+                || (activeCapture && (covers.contains(.output) || covers.contains(mainCover))) {
                 if !self.render(
                     source: source,
                     metadata: frozenSource == nil ? snapshot.metadata : frozenMetadata,
@@ -724,9 +741,9 @@ final class SceneRenderEngine {
         cursorStateOverride: CursorRenderState?
     ) -> Bool {
         guard let commandQueue, let textureCache else { return false }
-        guard renderingError(for: parameters.scene) == nil else { return false }
+        guard parameters.outputStopped || renderingError(for: parameters.scene) == nil else { return false }
         let outputEpoch = outputFrames.latest.epoch
-        let overlaySnapshot = liveOverlaySources?.snapshot()
+        let overlaySnapshot = parameters.outputStopped ? nil : liveOverlaySources?.snapshot()
         let scene = parameters.scene
         var compositionScene = scene
         if scene.webcamOnly {
@@ -735,7 +752,7 @@ final class SceneRenderEngine {
             compositionScene.blurMode = scene.webcam.isBlurred ? .entireFrame : .off
             compositionScene.blurRadius = Float(min(scene.outputWidth, scene.outputHeight)) * scene.webcamBlurStrength
         }
-        let coverWholeOutput = parameters.privacyCovers.contains(.output)
+        let coverWholeOutput = parameters.outputStopped || parameters.privacyCovers.contains(.output)
         let coverBase = coverWholeOutput || parameters.privacyCovers.contains(scene.webcamOnly ? .cameras : .screen)
         let coverCameras = parameters.privacyCovers.contains(.cameras)
         let showsOverlays = parameters.privacyProtectionAvailable && !parameters.emergencyPrivacyShieldActive && !coverWholeOutput
@@ -744,7 +761,7 @@ final class SceneRenderEngine {
             (self.backgroundMedia, self.sourceFallbackMedia, self.privacyCoverMedia)
         }
         var visibleCoverTargets = Set<PrivacyCoverTarget>()
-        if !parameters.emergencyPrivacyShieldActive {
+        if !parameters.outputStopped && !parameters.emergencyPrivacyShieldActive {
             if coverBase { visibleCoverTargets.insert(baseCoverTarget) }
             if coverCameras && showsOverlays && ((scene.webcam.enabled && !scene.webcamOnly)
                 || scene.additionalCameras.contains(where: { $0.layout.enabled })) {
@@ -1013,7 +1030,7 @@ final class SceneRenderEngine {
             alwaysBlur: SIMD4<UInt32>(scene.webcamOnly ? 0 : UInt32(parameters.alwaysBlurMasks.count), 0, 0, 0),
             placeholder: SIMD4(mainMissing ? 1 : 0, placeholderPhase, fallbackFrame == nil ? 0 : 1,
                                scene.webcamOnly ? 0 : Float(missingDisplays.count)),
-            cover: SIMD2<UInt32>(coverBase ? 1 : 0, baseCoverTexture == nil ? 0 : 1)
+            cover: SIMD2<UInt32>(parameters.outputStopped ? 2 : (coverBase ? 1 : 0), baseCoverTexture == nil ? 0 : 1)
         )
 
         let needsSourceBlur = !coverBase && !mainMissing && parameters.privacyProtectionAvailable
@@ -1136,13 +1153,13 @@ final class SceneRenderEngine {
         // that were already superseded while this render was being prepared.
         lock.lock()
         let latestSource = sourceFrameStore.latest
-        let sourceIsCurrent = latestSource.epoch == sourceEpoch
-            && sourceGeneration.map { $0 == latestSource.generation } != false
+        let sourceIsCurrent = parameters.outputStopped || (latestSource.epoch == sourceEpoch
+            && sourceGeneration.map { $0 == latestSource.generation } != false)
         guard self.parameters.revision == parameterRevision, sourceIsCurrent else {
             lock.unlock()
             return false
         }
-        if !mainMissing && parameters.privacyProtectionAvailable {
+        if !parameters.outputStopped && !mainMissing && parameters.privacyProtectionAvailable {
             lastSourceGeometry = SourceGeometry(mode: scene.sceneMode, selectedWindowID: scene.selectedWindowID,
                                                 webcamOnly: scene.webcamOnly, aspect: sourceAspect,
                                                 pose: cameraPose, foreground: foreground)
@@ -1155,7 +1172,7 @@ final class SceneRenderEngine {
             parameterLock.unlock()
             // GPU work is single-flight. A newer frame from the same source
             // doesn't invalidate this completed frame. A source reset still does.
-            let sourceIsCurrent = sourceFrameStore.latest.epoch == sourceEpoch
+            let sourceIsCurrent = parameters.outputStopped || sourceFrameStore.latest.epoch == sourceEpoch
             if buffer.status == .completed,
                configurationIsCurrent,
                sourceIsCurrent {
@@ -1171,7 +1188,7 @@ final class SceneRenderEngine {
                     || backgroundMedia?.isAnimated == true)
                 let animatedPlaceholder = animatesPlaceholder
                     && (!parameters.systemReduceMotionEnabled || fallbackMedia?.isAnimated == true)
-                if captureIsActive && (!isFrozen || animatedPlaceholder || animatedCover) && (animatedBackground || animatedPlaceholder || animatedCover || self.cameraDirector.isAnimating(configuration: Self.effectiveCameraConfiguration(
+                if !parameters.outputStopped && captureIsActive && (!isFrozen || animatedPlaceholder || animatedCover) && (animatedBackground || animatedPlaceholder || animatedCover || self.cameraDirector.isAnimating(configuration: Self.effectiveCameraConfiguration(
                     parameters.scene.camera,
                     systemReduceMotionEnabled: parameters.systemReduceMotionEnabled
                 ))) {

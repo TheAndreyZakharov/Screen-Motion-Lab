@@ -87,6 +87,10 @@ final class OBSWebSocketClient: ObservableObject {
     private var shouldMaintainConnection = false
     private var connectionWasLost = false
     private var lastMeterUpdate = Date.distantPast
+    private var broadcastMicrophoneStopped = false
+    private var microphoneMuteBeforeStop: [String: Bool] = [:]
+    private var microphoneOutputSyncTask: Task<Void, Never>?
+    private var microphoneOutputSyncPending = false
     var onDiagnostic: ((String, String?) -> Void)?
 
     init() {
@@ -274,6 +278,7 @@ final class OBSWebSocketClient: ObservableObject {
             let versionResponse = try await request("GetVersion")
             obsVersion = versionResponse["obsVersion"] as? String
             try await refreshScenes()
+            scheduleMicrophoneOutputSync()
             onDiagnostic?(isAutomaticRetry ? "OBS WebSocket reconnected" : "OBS WebSocket connected", nil)
         } catch {
             handshakeTimeoutTask.cancel()
@@ -403,7 +408,8 @@ final class OBSWebSocketClient: ObservableObject {
         }
     }
 
-    func configureSystemAudioInput(deviceUID: String, microphoneDeviceUID: String?, microphoneChannelMode: OBSMicrophoneChannelMode) async throws {
+    func configureSystemAudioInput(deviceUID: String, microphoneDeviceUID: String?, microphoneChannelMode: OBSMicrophoneChannelMode,
+                                   refreshExistingSystemDevice: Bool = true) async throws {
         guard isConnected else { throw OBSWebSocketError.disconnected }
         guard let sceneName = selectedScene ?? currentProgramScene else {
             throw OBSWebSocketError.requestFailed("Select an OBS scene before adding the audio source.")
@@ -428,7 +434,8 @@ final class OBSWebSocketClient: ObservableObject {
             named: "Screen Motion Lab System Audio",
             deviceUID: deviceUID,
             in: sceneName,
-            channelMode: .stereo
+            channelMode: .stereo,
+            refreshExistingDevice: refreshExistingSystemDevice
         )
         if let microphoneDeviceUID {
             try await configureCoreAudioInput(
@@ -439,6 +446,7 @@ final class OBSWebSocketClient: ObservableObject {
             )
             let state = try await request("GetInputMute", data: ["inputName": Self.managedMicrophoneName])
             microphoneIsMuted = state["inputMuted"] as? Bool
+            scheduleMicrophoneOutputSync()
         } else {
             try await removeCoreAudioInput(named: Self.managedMicrophoneName)
             microphoneIsMuted = nil
@@ -450,11 +458,66 @@ final class OBSWebSocketClient: ObservableObject {
 
     func toggleManagedMicrophoneMute() async throws {
         guard isConnected else { throw OBSWebSocketError.disconnected }
-        guard microphoneIsMuted != nil, !isChangingMicrophoneMute else { return }
+        guard !broadcastMicrophoneStopped, microphoneIsMuted != nil, !isChangingMicrophoneMute else { return }
         isChangingMicrophoneMute = true
         defer { isChangingMicrophoneMute = false }
         let response = try await request("ToggleInputMute", data: ["inputName": Self.managedMicrophoneName])
         if let muted = response["inputMuted"] as? Bool { microphoneIsMuted = muted }
+    }
+
+    func setBroadcastMicrophoneStopped(_ stopped: Bool) {
+        guard broadcastMicrophoneStopped != stopped else { return }
+        broadcastMicrophoneStopped = stopped
+        scheduleMicrophoneOutputSync()
+    }
+
+    private func scheduleMicrophoneOutputSync() {
+        guard isConnected, broadcastMicrophoneStopped || !microphoneMuteBeforeStop.isEmpty else { return }
+        microphoneOutputSyncPending = true
+        guard microphoneOutputSyncTask == nil else { return }
+        microphoneOutputSyncTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.microphoneOutputSyncTask = nil }
+            while self.isConnected && self.microphoneOutputSyncPending {
+                self.microphoneOutputSyncPending = false
+                do {
+                    try await self.syncMicrophoneOutput()
+                } catch {
+                    self.onDiagnostic?("OBS microphone output could not be updated", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func syncMicrophoneOutput() async throws {
+        guard let endpoint = requestedEndpoint else { return }
+        let connectionGeneration = generation
+        let response = try await request("GetInputList")
+        let inputs = response["inputs"] as? [[String: Any]] ?? []
+        guard connectionGeneration == generation,
+              let input = inputs.first(where: {
+                  $0["inputName"] as? String == Self.managedMicrophoneName
+                    && $0["inputKind"] as? String == "coreaudio_input_capture"
+              }) else { return }
+        let uuid = input["inputUuid"] as? String
+        let address = uuid.map { ["inputUuid": $0] } ?? ["inputName": Self.managedMicrophoneName]
+        let key = "\(endpoint.usesTLS)|\(endpoint.host)|\(endpoint.port)|\(uuid ?? Self.managedMicrophoneName)"
+        let state = try await request("GetInputMute", data: address)
+        guard connectionGeneration == generation, let muted = state["inputMuted"] as? Bool else { return }
+        if broadcastMicrophoneStopped {
+            if microphoneMuteBeforeStop[key] == nil { microphoneMuteBeforeStop[key] = muted }
+            if !muted { try await setMicrophoneMute(true, address: address) }
+        } else if let previous = microphoneMuteBeforeStop[key] {
+            if muted != previous { try await setMicrophoneMute(previous, address: address) }
+            if !broadcastMicrophoneStopped { microphoneMuteBeforeStop.removeValue(forKey: key) }
+        }
+    }
+
+    private func setMicrophoneMute(_ muted: Bool, address: [String: String]) async throws {
+        var data: [String: Any] = address
+        data["inputMuted"] = muted
+        _ = try await request("SetInputMute", data: data)
+        microphoneIsMuted = muted
     }
 
     func setSystemAudioInputVolume(_ multiplier: Double) async throws {
@@ -500,7 +563,8 @@ final class OBSWebSocketClient: ObservableObject {
         }
     }
 
-    private func configureCoreAudioInput(named inputName: String, deviceUID: String, in sceneName: String, channelMode: OBSMicrophoneChannelMode) async throws {
+    private func configureCoreAudioInput(named inputName: String, deviceUID: String, in sceneName: String,
+                                         channelMode: OBSMicrophoneChannelMode, refreshExistingDevice: Bool = false) async throws {
         let inputList = try await request("GetInputList")
         let inputs = inputList["inputs"] as? [[String: Any]] ?? []
         let existingInput = inputs.first { $0["inputName"] as? String == inputName }
@@ -516,11 +580,27 @@ final class OBSWebSocketClient: ObservableObject {
             guard existingInput["inputKind"] as? String == "coreaudio_input_capture" else {
                 throw OBSWebSocketError.requestFailed("An OBS source named \(inputName) already exists with a different source type. Rename it before enabling the Screen Motion Lab audio route.")
             }
-            _ = try await request("SetInputSettings", data: [
-                "inputName": inputName,
-                "inputSettings": settings,
-                "overlay": true
-            ])
+            let needsUpdate: Bool
+            if refreshExistingDevice {
+                needsUpdate = true
+            } else {
+                let response = try await request("GetInputSettings", data: ["inputName": inputName])
+                let current = response["inputSettings"] as? [String: Any] ?? [:]
+                needsUpdate = settings.contains { key, value in
+                    guard let currentValue = current[key] as? NSObject else {
+                        // OBS defaults to stereo downmix when this setting is absent.
+                        return key != "enable_downmix" || (value as? Bool) != true
+                    }
+                    return !currentValue.isEqual(value)
+                }
+            }
+            if needsUpdate {
+                _ = try await request("SetInputSettings", data: [
+                    "inputName": inputName,
+                    "inputSettings": settings,
+                    "overlay": true
+                ])
+            }
             let sceneResponse = try await request("GetSceneItemList", data: ["sceneName": sceneName])
             let items = sceneResponse["sceneItems"] as? [[String: Any]] ?? []
             let isAlreadyInScene = items.contains { $0["sourceName"] as? String == inputName }
@@ -684,6 +764,11 @@ final class OBSWebSocketClient: ObservableObject {
         case "InputMuteStateChanged":
             if eventData["inputName"] as? String == Self.managedMicrophoneName {
                 microphoneIsMuted = eventData["inputMuted"] as? Bool
+                if broadcastMicrophoneStopped && microphoneIsMuted == false { scheduleMicrophoneOutputSync() }
+            }
+        case "InputCreated":
+            if broadcastMicrophoneStopped && eventData["inputName"] as? String == Self.managedMicrophoneName {
+                scheduleMicrophoneOutputSync()
             }
         case "InputRemoved":
             if eventData["inputName"] as? String == Self.managedMicrophoneName { microphoneIsMuted = nil }

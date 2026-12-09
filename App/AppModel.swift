@@ -408,6 +408,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isCameraLocked = false
     @Published private(set) var systemReduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     @Published private(set) var isFrameFrozen = false
+    @Published var isPreviewPaused = false
+    @Published private(set) var isCaptureOutputStopped = false
     @Published private(set) var isShortcutRecording = false
     @Published private(set) var inputMonitoringPermissionGranted = false
     @Published private(set) var screenCapturePermissionGranted = false
@@ -568,6 +570,12 @@ final class AppModel: ObservableObject {
     }
 
     var isCapturing: Bool { hasActiveStream || status == .starting || status == .recovering }
+    var canStopCaptureOutput: Bool {
+        status != .stopping && !isCaptureOutputStopped
+            && (isCapturing || webcamOnlyCaptureActive || isShowingSourcePlaceholder
+                || frameBuffer.latest.sourceUnavailable
+                || (outputsSystemAudioToOBS && (obsSystemAudioBridge.isActive || obsSystemAudioBridge.hasManagedOBSInputs)))
+    }
     var activeTargetWindowID: UInt32? { lastActiveTargetWindowID }
     var isSyphonPublishingRequested: Bool { syphonShouldPublish }
     var isVirtualCameraPublishingRequested: Bool { virtualCameraShouldPublish }
@@ -727,8 +735,9 @@ final class AppModel: ObservableObject {
         hasActiveStream = false
     }
 
-    func configureSystemAudioForOBS() async {
-        guard !isShuttingDown, outputsSystemAudioToOBS else { return }
+    func configureSystemAudioForOBS(rebuildRoute: Bool = false, refreshExistingSystemDevice: Bool = true) async {
+        guard !isShuttingDown, !isCaptureOutputStopped, outputsSystemAudioToOBS else { return }
+        if rebuildRoute { obsSystemAudioBridge.requestRestart() }
         guard !isConfiguringSystemAudioForOBS else {
             needsOBSSystemAudioRefreshAfterConfiguration = true
             return
@@ -737,15 +746,17 @@ final class AppModel: ObservableObject {
         defer { finishOBSAudioConfiguration(reconcilingDisabledOutput: true) }
 
         do {
+            let previousDeviceRevision = obsSystemAudioBridge.deviceRevision
             let deviceUID = try await prepareOBSAudioDevice()
-            guard outputsSystemAudioToOBS, !isShuttingDown, !Task.isCancelled else { return }
+            guard outputsSystemAudioToOBS, !isCaptureOutputStopped, !isShuttingDown, !Task.isCancelled else { return }
             guard obsWebSocketClient.isConnected else {
                 obsSystemAudioBridge.report("Local audio device is ready. In OBS, add Audio Input Capture and select \(obsSystemAudioBridge.publishedDeviceName).")
                 return
             }
             obsSystemAudioBridge.markManagedOBSInputsExist(true)
-            try await syncOBSAudioInputs(systemDeviceUID: deviceUID)
-            guard outputsSystemAudioToOBS, !isShuttingDown, !Task.isCancelled else { return }
+            let needsRebind = refreshExistingSystemDevice || previousDeviceRevision != obsSystemAudioBridge.deviceRevision
+            try await syncOBSAudioInputs(systemDeviceUID: deviceUID, refreshExistingSystemDevice: needsRebind)
+            guard outputsSystemAudioToOBS, !isCaptureOutputStopped, !isShuttingDown, !Task.isCancelled else { return }
             shouldRemoveOBSAudioInputsOnReconnect = false
             obsSystemAudioBridge.report(obsSystemAudioBridge.includesMicrophone
                 ? "System audio and the selected microphone are routed to the selected OBS scene."
@@ -753,7 +764,7 @@ final class AppModel: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
-            guard outputsSystemAudioToOBS, !isShuttingDown else { return }
+            guard outputsSystemAudioToOBS, !isCaptureOutputStopped, !isShuttingDown else { return }
             obsSystemAudioBridge.report("OBS system audio setup failed: \(error.localizedDescription)", isError: true)
             recordDiagnostic("OBS system audio setup failed", details: error.localizedDescription)
         }
@@ -775,7 +786,7 @@ final class AppModel: ObservableObject {
 
         for delay in [UInt64(350_000_000), 800_000_000] {
             try Task.checkCancellation()
-            guard outputsSystemAudioToOBS, !isShuttingDown else { throw CancellationError() }
+            guard outputsSystemAudioToOBS, !isCaptureOutputStopped, !isShuttingDown else { throw CancellationError() }
             do {
                 return try obsSystemAudioBridge.start()
             } catch {
@@ -784,7 +795,7 @@ final class AppModel: ObservableObject {
                 try await Task.sleep(nanoseconds: delay)
             }
         }
-        guard outputsSystemAudioToOBS, !isShuttingDown else { throw CancellationError() }
+        guard outputsSystemAudioToOBS, !isCaptureOutputStopped, !isShuttingDown else { throw CancellationError() }
         return try obsSystemAudioBridge.start()
     }
 
@@ -795,7 +806,7 @@ final class AppModel: ObservableObject {
         guard !isShuttingDown else { return }
         if !outputsSystemAudioToOBS, reconcilingDisabledOutput {
             Task { await stopSystemAudioForOBS() }
-        } else if outputsSystemAudioToOBS, refresh || !reconcilingDisabledOutput {
+        } else if outputsSystemAudioToOBS, !isCaptureOutputStopped, refresh || !reconcilingDisabledOutput {
             Task { await configureSystemAudioForOBS() }
         }
     }
@@ -873,7 +884,7 @@ final class AppModel: ObservableObject {
         Task { await configureSystemAudioForOBS() }
     }
 
-    private func syncOBSAudioInputs(systemDeviceUID: String) async throws {
+    private func syncOBSAudioInputs(systemDeviceUID: String, refreshExistingSystemDevice: Bool = true) async throws {
         let microphoneDeviceUID: String?
         if obsSystemAudioBridge.includesMicrophone {
             let requestedID = configurationStore.scene.microphoneDeviceID
@@ -886,7 +897,8 @@ final class AppModel: ObservableObject {
         try await obsWebSocketClient.configureSystemAudioInput(
             deviceUID: systemDeviceUID,
             microphoneDeviceUID: microphoneDeviceUID,
-            microphoneChannelMode: obsMicrophoneChannelMode
+            microphoneChannelMode: obsMicrophoneChannelMode,
+            refreshExistingSystemDevice: refreshExistingSystemDevice
         )
         try await obsWebSocketClient.setSystemAudioInputVolume(Double(obsSystemAudioVolumePercent) / 100)
         if microphoneDeviceUID != nil {
@@ -966,12 +978,16 @@ final class AppModel: ObservableObject {
         shortcuts = shortcutSettings.shortcuts
         lastAppliedCaptureSettings = configurationStore.scene
         recordDiagnostic("Application started")
-        obsSystemAudioBridge.onAudioStalled = { [weak self] in
+        obsSystemAudioBridge.onAudioStalled = { [weak self] reason in
+            self?.recordDiagnostic("System audio recovery requested", details: reason)
             self?.scheduleOBSSystemAudioRecovery()
         }
         obsWebSocketClient.onDiagnostic = { [weak self] event, details in
             guard let self, !self.isShuttingDown else { return }
             self.recordDiagnostic(event, details: details)
+            if event == "OBS microphone output could not be updated", let details {
+                self.errorMessage = "Could not change the OBS microphone mute state: \(details)"
+            }
             guard event == "OBS WebSocket connected" || event == "OBS WebSocket reconnected" else { return }
             Task { @MainActor [weak self] in
                 guard let self, !self.isShuttingDown else { return }
@@ -1000,7 +1016,9 @@ final class AppModel: ObservableObject {
                 if !self.hasActiveStream {
                     self.hasActiveStream = true
                     self.status = .live
+                    self.setCaptureOutputStopped(false)
                     self.renderEngine.setCaptureActive(true)
+                    self.refreshSystemAudioAfterCaptureChange()
                     self.startPerformanceMonitoring()
                     if self.configurationStore.scene.enabledCameraSources.contains(where: {
                         if case .window = $0 { return true }
@@ -1270,9 +1288,8 @@ final class AppModel: ObservableObject {
                         if previous.microphoneDeviceID != scene.microphoneDeviceID,
                            self.obsSystemAudioBridge.isActive,
                            self.obsSystemAudioBridge.includesMicrophone,
-                           self.obsWebSocketClient.isConnected,
-                           let deviceUID = self.obsSystemAudioBridge.deviceUID {
-                            try await self.syncOBSAudioInputs(systemDeviceUID: deviceUID)
+                           self.obsWebSocketClient.isConnected {
+                            await self.configureSystemAudioForOBS(refreshExistingSystemDevice: false)
                             guard !self.isShuttingDown else { return }
                         }
                     } catch {
@@ -1365,7 +1382,7 @@ final class AppModel: ObservableObject {
     }
 
     var canMuteBroadcastMicrophone: Bool {
-        outputsSystemAudioToOBS && obsSystemAudioBridge.includesMicrophone
+        !isCaptureOutputStopped && outputsSystemAudioToOBS && obsSystemAudioBridge.includesMicrophone
             && obsWebSocketClient.isConnected && obsWebSocketClient.microphoneIsMuted != nil
     }
 
@@ -1387,7 +1404,7 @@ final class AppModel: ObservableObject {
     }
 
     func toggleBroadcastSystemAudioMute() {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, !isCaptureOutputStopped else { return }
         do {
             try obsSystemAudioBridge.setMuted(!obsSystemAudioBridge.isMuted)
         } catch {
@@ -1569,7 +1586,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseSource() {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, status != .stopping else { return }
         startupCaptureWaitingForPermission = false
         if webcamOnlyCaptureActive {
             webcamOnlyCaptureActive = false
@@ -2174,7 +2191,9 @@ final class AppModel: ObservableObject {
     }
 
     func stopCapture() async {
-        guard isCapturing || webcamOnlyCaptureActive || isShowingSourcePlaceholder || frameBuffer.latest.sourceUnavailable else { return }
+        guard canStopCaptureOutput else { return }
+        status = .stopping
+        setCaptureOutputStopped(true)
         disconnectedDisplayID = nil
         replayBuffer.update(live: false, scene: configurationStore.scene)
         if webcamOnlyCaptureActive {
@@ -2183,12 +2202,15 @@ final class AppModel: ObservableObject {
             configureLiveOverlays(configurationStore.scene)
             frameBuffer.clear()
             renderEngine.setCaptureActive(false)
+            isFrameFrozen = false
+            renderEngine.setFrozen(false)
             hasActiveStream = false
             status = .idle
             sourceName = "No source selected"
             return
         }
         captureSourceGeneration &+= 1
+        let stoppedGeneration = captureSourceGeneration
         windowCatalogRequestGeneration &+= 1
         captureSourceTransitionGeneration &+= 1
         captureSourceTransitionTask?.cancel()
@@ -2201,11 +2223,6 @@ final class AppModel: ObservableObject {
         resumeSyphonAfterCaptureRecovery = false
         shouldResumeAfterWake = false
         selectedCaptureFilter = nil
-        status = .stopping
-        if frameBuffer.latest.sourceUnavailable {
-            frameBuffer.clear()
-            setSyphonPublishing(false)
-        }
         windowRefreshTask?.cancel()
         windowRefreshTask = nil
         cameraTrackingTask?.cancel()
@@ -2217,19 +2234,50 @@ final class AppModel: ObservableObject {
         renderEngine.updateCursorState(.hidden)
         smoothedCursorPosition = nil
         lastCursorUpdateTime = 0
+        hasActiveStream = false
+        renderEngine.setCaptureActive(false)
         do {
             try await withCaptureOperation {
-                try await captureController.stop(hideOutput: configurationStore.scene.hideOutputWhenSourceEnds)
+                guard stoppedGeneration == self.captureSourceGeneration else { throw CancellationError() }
+                try await captureController.stop(hideOutput: true)
             }
+            guard stoppedGeneration == captureSourceGeneration else { return }
             status = .idle
             isDisplayCaptureSource = false
             sourceDisplayID = nil
             sourceFrame = nil
             monitorSwitchStatus = "Capture stopped."
         } catch {
+            guard stoppedGeneration == captureSourceGeneration else { return }
             errorMessage = error.localizedDescription
             status = .failed
         }
+    }
+
+    private func setCaptureOutputStopped(_ stopped: Bool) {
+        guard isCaptureOutputStopped != stopped else { return }
+        renderEngine.setOutputStopped(stopped)
+        isCaptureOutputStopped = stopped
+        obsWebSocketClient.setBroadcastMicrophoneStopped(stopped)
+        if stopped {
+            obsSystemAudioRecoveryTask?.cancel()
+            obsSystemAudioRecoveryTask = nil
+            if obsSystemAudioBridge.hasManagedOBSInputs, obsSystemAudioBridge.includesMicrophone,
+               !obsWebSocketClient.isConnected {
+                errorMessage = "OBS is disconnected. Reconnect it to mute the broadcast microphone."
+            }
+        }
+        do {
+            try obsSystemAudioBridge.setOutputStopped(stopped)
+        } catch {
+            recordDiagnostic("System audio route disconnected", details: error.localizedDescription)
+        }
+    }
+
+    private func refreshSystemAudioAfterCaptureChange() {
+        guard outputsSystemAudioToOBS, !isShuttingDown else { return }
+        obsSystemAudioBridge.resetRecoveryWindow()
+        Task { await configureSystemAudioForOBS(refreshExistingSystemDevice: false) }
     }
 
     func startRecording() {
@@ -2350,6 +2398,7 @@ final class AppModel: ObservableObject {
                 let hasClients = self.renderEngine.syphonHasClients
                 if self.syphonClientConnected != hasClients {
                     self.syphonClientConnected = hasClients
+                    if hasClients && self.isCaptureOutputStopped { self.renderEngine.requestRender() }
                 }
             }
         }
@@ -2395,7 +2444,7 @@ final class AppModel: ObservableObject {
             return
         }
         let frame = outputFrameBuffer.latest
-        guard (privacyProtectionAvailable || frame.isSourcePlaceholder),
+        guard (privacyProtectionAvailable || frame.isSourcePlaceholder || isCaptureOutputStopped),
               !isEmergencyPrivacyShieldActive,
               frame.pixelBuffer != nil else { return }
 
@@ -2933,12 +2982,15 @@ final class AppModel: ObservableObject {
         defer { updateReplayCapture() }
         switch state {
         case .running(let name):
+            guard status != .stopping else { return }
             recordDiagnostic("Capture started")
             captureAccessConfirmedThisLaunch = true
             screenCapturePermissionGranted = true
             sourceName = name
             hasActiveStream = true
+            setCaptureOutputStopped(false)
             renderEngine.setCaptureActive(true)
+            refreshSystemAudioAfterCaptureChange()
             startPerformanceMonitoring()
             if resumeSyphonAfterCaptureRecovery {
                 let hasProtectedWindows = configurationStore.scene.trackedWindows.contains(where: \.isPrivate)
@@ -2971,7 +3023,7 @@ final class AppModel: ObservableObject {
             renderEngine.updateCursorState(.hidden)
             smoothedCursorPosition = nil
             lastCursorUpdateTime = 0
-            if selectedCaptureFilter == nil || status == .stopping {
+            if !isCaptureOutputStopped && (selectedCaptureFilter == nil || status == .stopping) {
                 setSyphonPublishing(false)
             }
             windowRefreshTask?.cancel()
@@ -3331,11 +3383,11 @@ final class AppModel: ObservableObject {
     }
 
     private func scheduleOBSSystemAudioRecovery() {
-        guard !isShuttingDown, outputsSystemAudioToOBS else { return }
+        guard !isShuttingDown, !isCaptureOutputStopped, outputsSystemAudioToOBS else { return }
         obsSystemAudioRecoveryTask?.cancel()
         obsSystemAudioRecoveryTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 600_000_000) } catch { return }
-            guard let self, !self.isShuttingDown, self.outputsSystemAudioToOBS,
+            guard let self, !self.isShuttingDown, !self.isCaptureOutputStopped, self.outputsSystemAudioToOBS,
                   !Task.isCancelled else { return }
             self.obsSystemAudioRecoveryTask = nil
             guard !self.isConfiguringSystemAudioForOBS else {

@@ -533,6 +533,7 @@ fragment float4 previewFragment(
     constant float4* missingDisplays [[buffer(4)]]
 ) {
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (uniforms.cover.x == 2) return float4(0.0, 0.0, 0.0, 1.0);
     if (uniforms.safety.z != 0) {
         float3 neutral = uniforms.colorSpace.y > 0.5
             ? sdrToLinearP3(float3(0.075, 0.085, 0.105))

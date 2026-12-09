@@ -14,9 +14,9 @@ struct PreviewWindowView: View {
             HStack(spacing: 12) {
                 Circle().fill(model.isCapturing ? Color.green : Color.gray).frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(model.isCapturing ? "LIVE OUTPUT PREVIEW" : "OUTPUT PREVIEW")
+                    Text(model.isPreviewPaused ? "PREVIEW PAUSED" : model.isCapturing ? "LIVE OUTPUT PREVIEW" : "OUTPUT PREVIEW")
                         .font(.system(size: 10, weight: .bold, design: .rounded)).tracking(1.1)
-                    Text(model.isCapturing ? model.sourceName : "Select a source from the main window")
+                    Text(model.isCaptureOutputStopped ? "Output stopped" : model.isCapturing ? model.sourceName : "Select a source from the main window")
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
@@ -32,13 +32,23 @@ struct PreviewWindowView: View {
                 .menuStyle(.borderlessButton)
                 .help("Preview options")
                 Button {
-                    model.toggleFrameFreeze()
+                    model.isPreviewPaused.toggle()
                 } label: {
-                    Image(systemName: model.isFrameFrozen ? "play.fill" : "snowflake")
+                    Image(systemName: model.isPreviewPaused ? "play.fill" : "pause.fill")
                 }
                 .buttonStyle(.bordered)
-                .disabled(!model.isCapturing)
-                .help(model.isFrameFrozen ? "Resume live frames" : "Freeze current frame")
+                .disabled(!model.isPreviewPaused && !model.isCapturing && !model.isShowingSourcePlaceholder)
+                .help(model.isPreviewPaused ? "Resume preview" : "Pause preview")
+                .accessibilityLabel(model.isPreviewPaused ? "Resume preview" : "Pause preview")
+                Button {
+                    Task { await model.stopCapture() }
+                } label: {
+                    Image(systemName: "stop.fill")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!model.canStopCaptureOutput)
+                .help("Stop output and send black video with no audio to OBS")
+                .accessibilityLabel("Stop output")
                 Button {
                     model.toggleEmergencyPrivacyShield()
                 } label: {
@@ -62,13 +72,15 @@ struct PreviewWindowView: View {
 
             ZStack {
                 Color.black
-                MetalPreviewView(
-                    frameBuffer: model.outputFrameBuffer,
-                    colorSpace: model.outputColorSpace,
-                    maximumFrameRate: configuration.scene.previewFrameRate,
-                    quality: configuration.scene.previewQuality
-                )
-                if !model.hasFrame {
+                if !model.isPreviewPaused && !model.isCaptureOutputStopped {
+                    MetalPreviewView(
+                        frameBuffer: model.outputFrameBuffer,
+                        colorSpace: model.outputColorSpace,
+                        maximumFrameRate: configuration.scene.previewFrameRate,
+                        quality: configuration.scene.previewQuality
+                    )
+                }
+                if !model.isPreviewPaused && !model.isCaptureOutputStopped && !model.hasFrame {
                     VStack(spacing: 12) {
                         Image(systemName: "viewfinder")
                             .font(.system(size: 30, weight: .light))

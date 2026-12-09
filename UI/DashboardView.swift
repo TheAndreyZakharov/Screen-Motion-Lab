@@ -818,7 +818,7 @@ struct DashboardView: View {
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .tracking(1.2)
                         .foregroundStyle(.secondary)
-                    Text(model.sourceName)
+                    Text(model.isCaptureOutputStopped ? "Output stopped" : model.isPreviewPaused ? "Preview paused" : model.sourceName)
                         .font(.system(size: 14, weight: .medium))
                         .lineLimit(1)
                 }
@@ -831,12 +831,14 @@ struct DashboardView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
                 Button {
-                    model.toggleFrameFreeze()
+                    model.isPreviewPaused.toggle()
                 } label: {
-                    Label(model.isFrameFrozen ? "Resume" : "Freeze", systemImage: model.isFrameFrozen ? "play.fill" : "snowflake")
+                    Label(model.isPreviewPaused ? "Resume preview" : "Pause preview",
+                          systemImage: model.isPreviewPaused ? "play.fill" : "pause.fill")
                 }
                 .buttonStyle(.bordered)
-                .disabled(!model.isCapturing)
+                .disabled(!model.isPreviewPaused && !model.isCapturing && !model.isShowingSourcePlaceholder)
+                .help("Pause or resume the preview in Screen Motion Lab. Live output continues.")
             }
 
             Color.black
@@ -845,40 +847,42 @@ struct DashboardView: View {
                     contentMode: .fit
                 )
                 .overlay {
-                    ZStack {
-                        MetalPreviewView(
-                            frameBuffer: model.outputFrameBuffer,
-                            colorSpace: configuration.scene.activeOutputColorSpace,
-                            maximumFrameRate: configuration.scene.previewFrameRate,
-                            quality: configuration.scene.previewQuality
-                        )
+                    if !model.isPreviewPaused && !model.isCaptureOutputStopped {
+                        ZStack {
+                            MetalPreviewView(
+                                frameBuffer: model.outputFrameBuffer,
+                                colorSpace: configuration.scene.activeOutputColorSpace,
+                                maximumFrameRate: configuration.scene.previewFrameRate,
+                                quality: configuration.scene.previewQuality
+                            )
 
-                        if !model.hasFrame {
-                            VStack(spacing: 13) {
-                                ZStack {
-                                    Circle().fill(Color.white.opacity(0.06)).frame(width: 58, height: 58)
-                                    Image(systemName: model.isCapturing ? "viewfinder" : "rectangle.dashed.badge.record")
-                                        .font(.system(size: 22, weight: .medium))
-                                        .foregroundStyle(Color.white.opacity(0.78))
+                            if !model.hasFrame {
+                                VStack(spacing: 13) {
+                                    ZStack {
+                                        Circle().fill(Color.white.opacity(0.06)).frame(width: 58, height: 58)
+                                        Image(systemName: model.isCapturing ? "viewfinder" : "rectangle.dashed.badge.record")
+                                            .font(.system(size: 22, weight: .medium))
+                                            .foregroundStyle(Color.white.opacity(0.78))
+                                    }
+                                    VStack(spacing: 5) {
+                                        Text(model.isCapturing ? "Waiting for the first frame" : "Your live output appears here")
+                                            .font(.system(size: 14, weight: .semibold))
+                                        Text("Choose a display or a window to preview the composition.")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !model.isCapturing {
+                                        Button("Choose source") { model.chooseSource() }
+                                            .buttonStyle(.borderedProminent)
+                                            .tint(Color.labBlue)
+                                            .padding(.top, 3)
+                                    }
                                 }
-                                VStack(spacing: 5) {
-                                    Text(model.isCapturing ? "Waiting for the first frame" : "Your live output appears here")
-                                        .font(.system(size: 14, weight: .semibold))
-                                    Text("Choose a display or a window to preview the composition.")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
-                                }
-                                if !model.isCapturing {
-                                    Button("Choose source") { model.chooseSource() }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(Color.labBlue)
-                                        .padding(.top, 3)
-                                }
+                                .padding(12)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color.black)
                             }
-                            .padding(12)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.black)
                         }
                     }
                 }
@@ -924,14 +928,14 @@ struct DashboardView: View {
                         .buttonStyle(.bordered)
                 }
 
-                if model.isCapturing || model.isShowingSourcePlaceholder {
-                    Button(role: .destructive) {
-                        Task { await model.stopCapture() }
-                    } label: {
-                        Label("Stop output", systemImage: "stop.fill")
-                    }
-                    .buttonStyle(.bordered)
+                Button(role: .destructive) {
+                    Task { await model.stopCapture() }
+                } label: {
+                    Label("Stop output", systemImage: "stop.fill")
                 }
+                .buttonStyle(.bordered)
+                .disabled(!model.canStopCaptureOutput)
+                .help("Stop the broadcast and send black video with no audio to OBS.")
                 Spacer()
                 Text(model.outputSize)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -2137,6 +2141,10 @@ struct DashboardView: View {
                 Label("Turn on computer audio in Output to use the OBS audio controls.", systemImage: "speaker.slash")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
+            } else if model.isCaptureOutputStopped {
+                Label("Start capture to resume broadcast audio.", systemImage: "speaker.slash")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
             }
             SettingsCard(title: "Computer audio", subtitle: "System and application playback is mixed into a separate OBS audio input next to the Syphon video source.") {
                 statusLayout {
@@ -2151,11 +2159,12 @@ struct DashboardView: View {
                     if !compact { Spacer(minLength: 8) }
                     actionsLayout {
                         HStack {
-                            Button(obsSystemAudioBridge.isActive ? "Refresh audio" : "Start audio device") {
-                                Task { await model.configureSystemAudioForOBS() }
+                            Button(obsSystemAudioBridge.isActive ? "Repair audio" : "Start audio device") {
+                                Task { await model.configureSystemAudioForOBS(rebuildRoute: true) }
                             }
                             .buttonStyle(.bordered)
-                            if !obsSystemAudioBridge.isActive {
+                            .disabled(model.isCaptureOutputStopped)
+                            if !obsSystemAudioBridge.isActive && !model.isCaptureOutputStopped {
                                 Button("Restart after granting access") { model.restartApplicationToApplyPermission() }
                                     .buttonStyle(.bordered)
                             }
@@ -2166,6 +2175,7 @@ struct DashboardView: View {
                                 model.performShortcut(.toggleBroadcastSystemAudioMute)
                             }
                             .buttonStyle(.bordered)
+                            .disabled(model.isCaptureOutputStopped)
                             Button("Connection settings") { selection = .integrations }
                                 .buttonStyle(.bordered)
                         }
@@ -2212,14 +2222,16 @@ struct DashboardView: View {
                 .opacity(obsClient.isConnected ? 1 : 0.42)
                 Text(obsClient.isConnected
                      ? "Changes the Screen Motion Lab System Audio source in OBS, without changing Mac speaker volume."
-                     : "This volume control and the live signal meter become available with the managed OBS connection. In direct mode, use the OBS mixer.")
+                     : "In direct mode, use the OBS mixer to change the broadcast volume.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 obsAudioLevelMeter(
-                    obsSystemAudioBridge.isMuted ? -60
-                        : obsClient.isConnected ? obsClient.systemAudioLevelDB : obsSystemAudioBridge.systemAudioLevelDB,
+                    obsSystemAudioBridge.systemAudioLevelDB,
                     connected: obsSystemAudioBridge.isActive
                 )
+                if obsClient.isConnected {
+                    obsAudioLevelMeter(obsClient.systemAudioLevelDB, connected: obsSystemAudioBridge.isActive, title: "OBS")
+                }
             }
             .disabled(!model.outputsSystemAudioToOBS)
             .opacity(model.outputsSystemAudioToOBS ? 1 : 0.55)
@@ -2585,10 +2597,10 @@ struct DashboardView: View {
         selectedCameraLayerID = layer.id
     }
 
-    private func obsAudioLevelMeter(_ decibels: Double, connected: Bool) -> some View {
+    private func obsAudioLevelMeter(_ decibels: Double, connected: Bool, title: String = "Signal") -> some View {
         let fraction = connected ? max(0, min(1, (decibels + 60) / 60)) : 0
         return HStack(spacing: 10) {
-            Text("Signal")
+            Text(title)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
                 .frame(width: 48, alignment: .leading)
@@ -2980,7 +2992,6 @@ struct DashboardView: View {
                 }
             }
             SettingsCard(title: "Safe output", subtitle: "If a private window mask becomes unavailable, hide output rather than reveal the source.") {
-                Toggle("Hide output when the source stops", isOn: $configuration.scene.hideOutputWhenSourceEnds)
                 Toggle("Exclude Screen Motion Lab windows from capture", isOn: $configuration.scene.excludeOwnWindows)
                 Text("Selected windows and privacy masks are managed alongside the active source.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)

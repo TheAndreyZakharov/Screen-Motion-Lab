@@ -1025,6 +1025,7 @@ struct SceneConfiguration: Codable, Equatable {
     var selectedWindowBundleIdentifier: String?
     var trackedWindows: [TrackedWindow] = []
     var excludeOwnWindows = false
+    // Kept for older profiles. An explicit stop now always sends black.
     var hideOutputWhenSourceEnds = true
     var camera = CameraConfiguration()
     // Optional to preserve decoding compatibility with profiles written before per-app rules existed.

@@ -183,9 +183,10 @@ struct ScreenDeckView: View {
     private func isAvailable(_ action: ShortcutAction) -> Bool {
         switch action {
         case .toggleBroadcastMicrophoneMute: model.canMuteBroadcastMicrophone
+        case .toggleBroadcastSystemAudioMute: !model.isCaptureOutputStopped
         case .saveReplay: replay.isEnabled
         case .startCapture: !model.isCapturing
-        case .stopCapture: model.isCapturing || model.isShowingSourcePlaceholder || configuration.scene.webcamOnly
+        case .stopCapture: model.canStopCaptureOutput
         case .freezeFrame: model.isCapturing || model.isFrameFrozen
         case .privacyShield: !model.isEmergencyPrivacyShieldActive || model.privacyProtectionAvailable
         default: true

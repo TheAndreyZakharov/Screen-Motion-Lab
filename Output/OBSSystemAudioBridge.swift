@@ -1,4 +1,5 @@
 import AppKit
+import Accelerate
 import Combine
 import CoreAudio
 import Foundation
@@ -6,23 +7,32 @@ import Foundation
 private final class AudioTapMeterState: @unchecked Sendable {
     private let lock = NSLock()
     private var levelDB: Double = -60
-    private var lastBufferTime: UInt64?
+    private var lastBufferTime = DispatchTime.now().uptimeNanoseconds
+    private var lastSignalTime = DispatchTime.now().uptimeNanoseconds
 
-    func receive(_ value: Double) {
+    func receive(rms: Double) {
         lock.withLock {
-            levelDB = value
-            lastBufferTime = DispatchTime.now().uptimeNanoseconds
+            let now = DispatchTime.now().uptimeNanoseconds
+            levelDB = rms > 0 ? max(-60, min(0, 20 * log10(rms))) : -60
+            lastBufferTime = now
+            if rms > 0.000_000_1 { lastSignalTime = now }
         }
     }
 
-    func resetLevel() {
-        lock.withLock { levelDB = -60 }
+    func allowSignalToSettle(clearLevel: Bool) {
+        lock.withLock {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lastBufferTime = now
+            lastSignalTime = now
+            if clearLevel { levelDB = -60 }
+        }
     }
 
-    func snapshot() -> (level: Double, stalled: Bool) {
+    func snapshot() -> (level: Double, stalled: Bool, silent: Bool) {
         lock.withLock {
-            let stalled = lastBufferTime.map { DispatchTime.now().uptimeNanoseconds - $0 >= 4_000_000_000 } ?? false
-            return (stalled ? -60 : levelDB, stalled)
+            let now = DispatchTime.now().uptimeNanoseconds
+            let stalled = now - lastBufferTime >= 4_000_000_000
+            return (stalled ? -60 : levelDB, stalled, now - lastSignalTime >= 5_000_000_000)
         }
     }
 }
@@ -34,8 +44,9 @@ final class OBSSystemAudioBridge: ObservableObject {
     private(set) var hasError = false
     @Published private(set) var status = "System audio for OBS is off"
     @Published private(set) var deviceUID: String?
+    private(set) var deviceRevision: UInt64 = 0
     @Published private(set) var systemAudioLevelDB: Double = -60
-    var onAudioStalled: (() -> Void)?
+    var onAudioStalled: ((String) -> Void)?
     @Published private(set) var hasManagedOBSInputs: Bool
     @Published var includesMicrophone: Bool {
         didSet { UserDefaults.standard.set(includesMicrophone, forKey: Self.includesMicrophoneKey) }
@@ -58,6 +69,10 @@ final class OBSSystemAudioBridge: ObservableObject {
     private var excludedProcessObjectIDs = Set<AudioObjectID>()
     private var meterState = AudioTapMeterState()
     private var meterRefreshTask: Task<Void, Never>?
+    private var automaticRecoveryAttempts = 0
+    private var restartRequested = false
+    private var outputStopped = false
+    private var isSilenced: Bool { isMuted || outputStopped }
 
     init() {
         includesMicrophone = UserDefaults.standard.object(forKey: Self.includesMicrophoneKey) as? Bool ?? true
@@ -82,7 +97,7 @@ final class OBSSystemAudioBridge: ObservableObject {
         let description = makeTapDescription(exclusions)
 
         var createdTap = AudioObjectID(kAudioObjectUnknown)
-        let tapStatus = AudioHardwareCreateProcessTap(isMuted ? Self.silentDescription(matching: description) : description, &createdTap)
+        let tapStatus = AudioHardwareCreateProcessTap(isSilenced ? Self.silentDescription(matching: description) : description, &createdTap)
         guard tapStatus == noErr else { throw BridgeError.coreAudio("Could not create the system audio tap", tapStatus) }
         tapID = createdTap
         liveTapDescription = description
@@ -114,16 +129,18 @@ final class OBSSystemAudioBridge: ObservableObject {
             createdAggregate,
             DispatchQueue(label: "com.screenmotionlab.system-audio-meter", qos: .userInitiated)
         ) { _, inputData, _, _, _ in
-            guard let samples = inputData.pointee.mBuffers.mData?.assumingMemoryBound(to: Float.self) else { return }
-            let sampleCount = Int(inputData.pointee.mBuffers.mDataByteSize) / MemoryLayout<Float>.size
-            guard sampleCount > 0 else { return }
-            var sumSquares = 0.0
-            for index in 0..<sampleCount {
-                let sample = Double(samples[index])
-                sumSquares += sample * sample
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+            var sampleCount = 0
+            var energy = 0.0
+            for buffer in buffers {
+                let count = Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride
+                guard count > 0, let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                var sum: Float = 0
+                vDSP_svesq(samples, 1, &sum, vDSP_Length(count))
+                energy += Double(sum)
+                sampleCount += count
             }
-            let rms = sqrt(sumSquares / Double(sampleCount))
-            meterState.receive(rms > 0 ? max(-60, min(0, 20 * log10(rms))) : -60)
+            if sampleCount > 0 { meterState.receive(rms: sqrt(energy / Double(sampleCount))) }
         }
         guard ioProcStatus == noErr, let createdIOProc else {
             destroyAggregate()
@@ -143,19 +160,35 @@ final class OBSSystemAudioBridge: ObservableObject {
         pendingOrphanReleaseUID = nil
         defaultOutputAtStart = Self.defaultOutputDevice()
         deviceUID = uid
+        deviceRevision &+= 1
         isActive = true
         hasError = false
         status = "System audio is available to OBS as \(publishedDeviceName)"
         meterRefreshTask = Task { [weak self] in
-            var reportedStall = false
+            var nextPlaybackCheck: UInt64 = 0
             while !Task.isCancelled {
                 guard let self else { return }
                 let meter = meterState.snapshot()
-                let level = self.isMuted ? -60 : meter.level
+                let level = self.isSilenced ? -60 : meter.level
                 if self.systemAudioLevelDB != level { self.systemAudioLevelDB = level }
-                let stalled = !self.isMuted && meter.stalled
-                if stalled && !reportedStall { self.onAudioStalled?() }
-                reportedStall = stalled
+                if !self.isSilenced, !self.restartRequested {
+                    if meter.level > -60 { self.automaticRecoveryAttempts = 0 }
+                    if meter.stalled || meter.silent {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        if now >= nextPlaybackCheck {
+                            nextPlaybackCheck = now + 2_000_000_000
+                            if self.hasExternalPlayback() {
+                                if self.automaticRecoveryAttempts < 2 {
+                                    self.requestAutomaticRecovery(meter.stalled
+                                        ? "Core Audio stopped delivering system audio buffers."
+                                        : "Core Audio is returning silence while an application has an active audio output.")
+                                }
+                            } else {
+                                self.automaticRecoveryAttempts = 0
+                            }
+                        }
+                    }
+                }
                 do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
             }
         }
@@ -164,13 +197,46 @@ final class OBSSystemAudioBridge: ObservableObject {
 
     func setMuted(_ muted: Bool) throws {
         guard isMuted != muted else { return }
+        if !outputStopped { try applySilence(muted) }
+        isMuted = muted
+    }
+
+    func setOutputStopped(_ stopped: Bool) throws {
+        guard outputStopped != stopped else { return }
+        outputStopped = stopped
+        guard !isMuted else { return }
+        do {
+            try applySilence(stopped)
+        } catch {
+            // Disconnect the device if its tap rejected the change.
+            stop()
+            throw error
+        }
+    }
+
+    private func applySilence(_ silent: Bool) throws {
         if let tapID, let liveTapDescription {
-            let description = muted ? Self.silentDescription(matching: liveTapDescription) : liveTapDescription
+            let description = silent ? Self.silentDescription(matching: liveTapDescription) : liveTapDescription
             try Self.updateTap(tapID, description: description, operation: "Could not change the system audio mute state")
         }
-        isMuted = muted
-        meterState.resetLevel()
+        resetRecoveryWindow(clearLevel: true)
         systemAudioLevelDB = -60
+    }
+
+    func resetRecoveryWindow(clearLevel: Bool = false) {
+        automaticRecoveryAttempts = 0
+        meterState.allowSignalToSettle(clearLevel: clearLevel)
+    }
+
+    func requestRestart() {
+        automaticRecoveryAttempts = 0
+        restartRequested = isActive
+    }
+
+    private func requestAutomaticRecovery(_ reason: String) {
+        automaticRecoveryAttempts += 1
+        restartRequested = true
+        onAudioStalled?(reason)
     }
 
     private static func silentDescription(matching live: CATapDescription) -> CATapDescription {
@@ -192,6 +258,7 @@ final class OBSSystemAudioBridge: ObservableObject {
         destroyTap()
         deviceUID = nil
         defaultOutputAtStart = nil
+        restartRequested = false
         excludedProcessObjectIDs.removeAll()
         isActive = false
         hasError = false
@@ -213,7 +280,7 @@ final class OBSSystemAudioBridge: ObservableObject {
         guard exclusions.processes != excludedProcessObjectIDs else { return }
         let description = makeTapDescription(exclusions)
         description.uuid = liveTapDescription.uuid
-        if !isMuted {
+        if !isSilenced {
             try Self.updateTap(tapID, description: description, operation: "Could not refresh the system audio exclusions")
         }
         self.liveTapDescription = description
@@ -235,7 +302,35 @@ final class OBSSystemAudioBridge: ObservableObject {
     }
 
     var needsDeviceRestart: Bool {
-        !isPublishedDeviceAvailable() || outputDeviceChanged || (!isMuted && meterState.snapshot().stalled)
+        restartRequested || !isPublishedDeviceAvailable() || outputDeviceChanged
+    }
+
+    private func hasExternalPlayback() -> Bool {
+        var address = Self.globalAddress(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(Self.systemObject, &address, 0, nil, &size) == noErr,
+              size >= MemoryLayout<AudioObjectID>.stride else { return false }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.stride)
+        let result = processes.withUnsafeMutableBytes {
+            AudioObjectGetPropertyData(Self.systemObject, &address, 0, nil, &size, $0.baseAddress!)
+        }
+        guard result == noErr else { return false }
+        let exclusions = Self.currentExclusions()
+        for process in processes.prefix(Int(size) / MemoryLayout<AudioObjectID>.stride)
+            where !exclusions.processes.contains(process) {
+            address = Self.globalAddress(kAudioProcessPropertyIsRunningOutput)
+            var running: UInt32 = 0
+            var bytes = UInt32(MemoryLayout.size(ofValue: running))
+            guard AudioObjectGetPropertyData(process, &address, 0, nil, &bytes, &running) == noErr,
+                  running != 0 else { continue }
+            address = Self.globalAddress(kAudioProcessPropertyBundleID)
+            var bundle: Unmanaged<CFString>?
+            bytes = UInt32(MemoryLayout.size(ofValue: bundle))
+            if AudioObjectGetPropertyData(process, &address, 0, nil, &bytes, &bundle) == noErr,
+               let id = bundle?.takeRetainedValue() as String?, exclusions.bundleIDs.contains(id) { continue }
+            return true
+        }
+        return false
     }
 
     private func publishDevice(tapUID: CFString) throws -> (AudioObjectID, String) {
