@@ -716,8 +716,18 @@ struct DashboardView: View {
     }
 
     private func chooseBackgroundImage(forMissingSource: Bool = false) {
+        chooseVisualMedia(title: forMissingSource ? "Choose a Source Fallback" : "Choose a Background Photo, GIF, or Video") { bookmark in
+            if forMissingSource {
+                configuration.scene.sourceFallbackBookmark = bookmark
+            } else {
+                configuration.scene.backgroundImageBookmark = bookmark
+            }
+        }
+    }
+
+    private func chooseVisualMedia(title: String, save: @escaping (Data) -> Void) {
         let panel = NSOpenPanel()
-        panel.title = forMissingSource ? "Choose a Source Fallback" : "Choose a Background Photo, GIF, or Video"
+        panel.title = title
         panel.allowedContentTypes = [.image, .movie]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
@@ -725,11 +735,7 @@ struct DashboardView: View {
             guard response == .OK, let url = panel.url else { return }
             do {
                 let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-                if forMissingSource {
-                    configuration.scene.sourceFallbackBookmark = bookmark
-                } else {
-                    configuration.scene.backgroundImageBookmark = bookmark
-                }
+                save(bookmark)
             } catch {
                 profileError = error.localizedDescription
             }
@@ -1107,7 +1113,6 @@ struct DashboardView: View {
             scene.sceneMode = .screen
             scene.camera.mode = .smart
             scene.blurMode = .background
-            scene.blurRadius = max(scene.blurRadius, 32)
             scene.selectedWindowID = nil
             scene.selectedWindowBundleIdentifier = nil
         case .fullScreen:
@@ -1273,7 +1278,8 @@ struct DashboardView: View {
                 }
                 .pickerStyle(.segmented)
                 if configuration.scene.blurMode != .off {
-                    LabeledSlider(title: "Strength", value: $configuration.scene.blurRadius, range: 1 ... 48, suffix: " px")
+                    LabeledSlider(title: "Strength", value: $configuration.scene.blurRadius,
+                                  range: 1 ... SceneConfiguration.maximumBlurRadius, suffix: " px")
                 }
                 if configuration.scene.blurMode == .selectedWindows || configuration.scene.blurMode == .background {
                     if configuration.scene.sceneMode == .screen {
@@ -2330,15 +2336,22 @@ struct DashboardView: View {
             }
 
             CameraSourcePreview(sources: model.liveOverlaySources, source: selectedLayer?.source) { image, status in
+                let cameraCovered = model.activePrivacyCovers.contains(.cameras)
+                let previewImage = cameraCovered ? nil : image
                 SettingsCard(title: selectedLayer == nil ? "Main camera" : "Selected source",
                              subtitle: "Drag the white edges to crop. Drag inside the box to move it.") {
                     cameraSourceDetails(selectedLayer)
                     if selectedLayout.wrappedValue.enabled || (selectedLayer == nil && configuration.scene.webcamOnly) {
-                        WebcamCropEditor(image: image, webcam: selectedLayout, centerCropFocus: selectedLayer != nil)
-                            .id(selectedLayer?.id)
-                        if image == nil {
-                            Text(status ?? "Waiting for a frame from this source.")
+                        if cameraCovered {
+                            Text("Camera cover is active.")
                                 .font(.system(size: 11)).foregroundStyle(.secondary)
+                        } else {
+                            WebcamCropEditor(image: previewImage, webcam: selectedLayout, centerCropFocus: selectedLayer != nil)
+                                .id(selectedLayer?.id)
+                            if image == nil {
+                                Text(status ?? "Waiting for a frame from this source.")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     cameraCropControls(selectedLayout, isMain: selectedLayer == nil)
@@ -2354,7 +2367,7 @@ struct DashboardView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 270)
-                    cameraPlacementCanvas(outputAspect: outputAspect, image: image)
+                    cameraPlacementCanvas(outputAspect: outputAspect, image: previewImage)
                     cameraSizeControls(selectedLayout, outputAspect: outputAspect)
                 }
             }
@@ -2534,7 +2547,9 @@ struct DashboardView: View {
         return CameraPlacementTile(layout: layout, canvasSize: canvasSize, outputAspect: outputAspect,
             sourceAspect: cameraFrameAspect(sourceFrame), image: selected ? image : nil,
             number: number, color: cameraLayerColor(number), isSelected: selected,
-            showsMinimum: webcamPlacementShowsMinimum) { selectedCameraLayerID = id }
+            showsMinimum: webcamPlacementShowsMinimum,
+            blurStrength: layout.wrappedValue.isBlurred ? configuration.scene.webcamBlurStrength : 0
+        ) { selectedCameraLayerID = id }
             .zIndex(selected ? 1 : 0)
     }
 
@@ -2970,6 +2985,44 @@ struct DashboardView: View {
                 Text("Selected windows and privacy masks are managed alongside the active source.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                 windowMaskList
+            }
+            SettingsCard(title: "Blur strength", subtitle: "Applies when you turn on screen or webcam blur.") {
+                LabeledSlider(title: "Screen blur", value: $configuration.scene.blurRadius,
+                              range: 1 ... SceneConfiguration.maximumBlurRadius, suffix: " px")
+                LabeledSlider(title: "Webcam blur", value: $configuration.scene.webcamBlurStrength,
+                              range: SceneConfiguration.webcamBlurRange, suffix: "%", multiplier: 100)
+            }
+            SettingsCard(title: "Privacy covers", subtitle: "Replace the screen, camera layers, or entire broadcast with a photo, GIF, or video. Missing media shows as black.") {
+                ForEach(PrivacyCoverTarget.allCases) { target in
+                    privacyCoverControls(target)
+                }
+                Button("Configure cover hotkeys") { selection = .hotkeys }
+                    .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private func privacyCoverControls(_ target: PrivacyCoverTarget) -> some View {
+        let hasMedia = configuration.scene.privacyCoverBookmarks?[target] != nil
+        return VStack(alignment: .leading, spacing: 8) {
+            Toggle(target.title, isOn: Binding(
+                get: { model.activePrivacyCovers.contains(target) },
+                set: { model.setPrivacyCover(target, enabled: $0) }
+            ))
+            .toggleStyle(.switch)
+            HStack {
+                Button(hasMedia ? "Replace media…" : "Choose photo, GIF or video…") {
+                    chooseVisualMedia(title: "Choose Privacy Cover Media") { bookmark in
+                        var covers = configuration.scene.privacyCoverBookmarks ?? [:]
+                        covers[target] = bookmark
+                        configuration.scene.privacyCoverBookmarks = covers
+                    }
+                }
+                if hasMedia {
+                    Button("Use black") {
+                        configuration.scene.privacyCoverBookmarks?.removeValue(forKey: target)
+                    }
+                }
             }
         }
     }
@@ -3471,6 +3524,7 @@ private struct CameraPlacementTile: View {
     let color: Color
     let isSelected: Bool
     let showsMinimum: Bool
+    let blurStrength: Float
     let onSelect: () -> Void
     @State private var dragOrigin: CGPoint?
 
@@ -3491,7 +3545,7 @@ private struct CameraPlacementTile: View {
                     Image(decorative: image, scale: 1).resizable()
                         .frame(width: fullWidth, height: fullHeight)
                         .position(x: fullWidth * (0.5 - crop.minX), y: fullHeight * (0.5 - crop.minY))
-                        .blur(radius: layout.isBlurred ? 8 : 0)
+                        .blur(radius: min(proxy.size.width, proxy.size.height) * CGFloat(blurStrength) / 3)
                 }
                 .clipShape(shape)
             }

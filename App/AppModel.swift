@@ -32,6 +32,9 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
     case toggleEntireFrameBlur
     case toggleWebcam
     case toggleWebcamBlur
+    case toggleScreenCover
+    case toggleCameraCover
+    case toggleOutputCover
     case saveReplay
     case toggleMicrophoneMonitoring
     case toggleBroadcastMicrophoneMute
@@ -62,10 +65,22 @@ enum ShortcutAction: String, CaseIterable, Codable, Hashable, Identifiable {
         case .toggleEntireFrameBlur: "Toggle entire frame blur"
         case .toggleWebcam: "Toggle webcam"
         case .toggleWebcamBlur: "Toggle webcam blur"
+        case .toggleScreenCover: "Toggle screen cover"
+        case .toggleCameraCover: "Toggle camera cover"
+        case .toggleOutputCover: "Toggle full output cover"
         case .saveReplay: "Save replay clip"
         case .toggleMicrophoneMonitoring: "Listen to microphone"
         case .toggleBroadcastMicrophoneMute: "Mute broadcast microphone"
         case .toggleBroadcastSystemAudioMute: "Mute broadcast app audio"
+        }
+    }
+
+    var privacyCoverTarget: PrivacyCoverTarget? {
+        switch self {
+        case .toggleScreenCover: .screen
+        case .toggleCameraCover: .cameras
+        case .toggleOutputCover: .output
+        default: nil
         }
     }
 }
@@ -130,6 +145,9 @@ struct GlobalShortcut: Codable, Equatable, Identifiable {
         .init(action: .toggleEntireFrameBlur, keyCode: 14, modifiers: ShortcutModifier.standard),
         .init(action: .toggleWebcam, keyCode: 47, modifiers: ShortcutModifier.standard),
         .init(action: .toggleWebcamBlur, keyCode: 43, modifiers: ShortcutModifier.standard),
+        .init(action: .toggleScreenCover, keyCode: 18, modifiers: ShortcutModifier.standard, isEnabled: false),
+        .init(action: .toggleCameraCover, keyCode: 19, modifiers: ShortcutModifier.standard, isEnabled: false),
+        .init(action: .toggleOutputCover, keyCode: 20, modifiers: ShortcutModifier.standard, isEnabled: false),
         .init(action: .saveReplay, keyCode: 7, modifiers: ShortcutModifier.standard, isEnabled: false),
         .init(action: .toggleMicrophoneMonitoring, keyCode: UInt32(kVK_F16), modifiers: 0, isEnabled: false),
         .init(action: .toggleBroadcastMicrophoneMute, keyCode: UInt32(kVK_F17), modifiers: 0, isEnabled: false),
@@ -381,6 +399,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isOBSVirtualCameraPublishing = false
     @Published private(set) var isOBSVirtualCameraStarting = false
     @Published private(set) var isEmergencyPrivacyShieldActive = false
+    @Published private(set) var activePrivacyCovers: Set<PrivacyCoverTarget> = []
     @Published private(set) var isEmergencyShortcutRegistered = false
     @Published private(set) var shortcutError: String?
     @Published private(set) var shortcutRegistration: [ShortcutAction: ShortcutRegistrationStatus] = [:]
@@ -2625,6 +2644,12 @@ final class AppModel: ObservableObject {
         setEmergencyPrivacyShield(!isEmergencyPrivacyShieldActive)
     }
 
+    func setPrivacyCover(_ target: PrivacyCoverTarget, enabled: Bool) {
+        if enabled { activePrivacyCovers.insert(target) }
+        else { activePrivacyCovers.remove(target) }
+        renderEngine.setPrivacyCovers(activePrivacyCovers)
+    }
+
     func setEmergencyPrivacyShield(_ active: Bool) {
         guard active != isEmergencyPrivacyShieldActive else { return }
         if !active && !privacyProtectionAvailable {
@@ -2775,6 +2800,11 @@ final class AppModel: ObservableObject {
             configurationStore.scene.webcam.enabled.toggle()
         case .toggleWebcamBlur:
             configurationStore.scene.webcam.isBlurred.toggle()
+            updateRenderer()
+        case .toggleScreenCover, .toggleCameraCover, .toggleOutputCover:
+            if let target = action.privacyCoverTarget {
+                setPrivacyCover(target, enabled: !activePrivacyCovers.contains(target))
+            }
         case .saveReplay:
             Task { await replayBuffer.save() }
         case .toggleMicrophoneMonitoring:

@@ -162,7 +162,8 @@ struct ScreenDeckView: View {
     }
 
     private func engagedState(_ action: ShortcutAction) -> Bool? {
-        switch action {
+        if let target = action.privacyCoverTarget { return model.activePrivacyCovers.contains(target) }
+        return switch action {
         case .toggleMicrophoneMonitoring: monitor.isRunning || monitor.isStarting
         case .toggleBroadcastMicrophoneMute: obs.microphoneIsMuted
         case .toggleBroadcastSystemAudioMute: audioBridge.isMuted
@@ -224,6 +225,9 @@ struct ScreenDeckView: View {
         case .toggleEntireFrameBlur: "drop.halffull"
         case .toggleWebcam: active ? "video.fill" : "video.slash"
         case .toggleWebcamBlur: "person.crop.square"
+        case .toggleScreenCover: "display.trianglebadge.exclamationmark"
+        case .toggleCameraCover: "video.slash"
+        case .toggleOutputCover: "rectangle.slash"
         case .saveReplay: "film"
         case .toggleMicrophoneMonitoring: "headphones"
         case .toggleBroadcastMicrophoneMute: active ? "mic.slash.fill" : "mic"

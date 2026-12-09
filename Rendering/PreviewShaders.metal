@@ -30,9 +30,9 @@ struct PreviewUniforms {
     float4 clickPosition;
     float4 placement;
     float4 colorSpace;
-    float4 blur;
     uint4 alwaysBlur;
     float4 placeholder;
+    uint2 cover;
 };
 
 float3 pqToLinear(float3 encoded) {
@@ -111,7 +111,9 @@ float4 finishFrameOutput(float4 color, float2 uv, constant PreviewUniforms& unif
 }
 
 float4 decodeFrameSample(float4 color, constant PreviewUniforms& uniforms) {
-    if (uniforms.colorSpace.x > 0.5) color.rgb = pqToLinear(color.rgb);
+    if (uniforms.colorSpace.x > 0.5) {
+        color.rgb = uniforms.colorSpace.z > 0.5 ? sdrToLinearP3(color.rgb) * 0.0203 : pqToLinear(color.rgb);
+    }
     else if (uniforms.colorSpace.y > 0.5) color.rgb = sdrToLinearP3(color.rgb);
     return color;
 }
@@ -127,14 +129,20 @@ float4 sampleFrame(
     return decodeFrameSample(frame.sample(frameSampler, frameUV), uniforms);
 }
 
+struct BlurPassUniforms {
+    float4 crop;
+    float4 radiusAndSampleStep;
+    uint colorMode;
+};
+
 fragment float4 blurDownsampleFragment(
     PreviewVertex in [[stage_in]],
     texture2d<float> frame [[texture(0)]],
-    constant PreviewUniforms& uniforms [[buffer(0)]]
+    constant BlurPassUniforms& uniforms [[buffer(0)]]
 ) {
     constexpr sampler frameSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    const float2 sourceUV = uniforms.sourceContent.xy + in.uv * uniforms.sourceContent.zw;
-    const float2 offset = uniforms.blur.zw / 3.0;
+    const float2 sourceUV = uniforms.crop.xy + in.uv * uniforms.crop.zw;
+    const float2 offset = uniforms.radiusAndSampleStep.zw / 3.0;
     float4 color = float4(0.0);
     for (int y = -1; y <= 1; ++y) {
         const float weightY = y == 0 ? 2.0 : 1.0;
@@ -142,11 +150,13 @@ fragment float4 blurDownsampleFragment(
             const float weightX = x == 0 ? 2.0 : 1.0;
             const float4 sampleColor = frame.sample(
                 frameSampler,
-                sourceUV + float2(float(x) * offset.x, float(y) * offset.y)
+                clamp(sourceUV + float2(float(x) * offset.x, float(y) * offset.y),
+                      uniforms.crop.xy, uniforms.crop.xy + uniforms.crop.zw)
             );
             float3 linearSample = sampleColor.rgb;
-            if (uniforms.colorSpace.x > 0.5) linearSample = pqToLinear(linearSample);
-            else if (uniforms.colorSpace.y > 0.5) linearSample = sdrToLinearP3(linearSample);
+            if (uniforms.colorMode == 3) linearSample = sdrToLinearP3(linearSample) * 0.0203;
+            else if (uniforms.colorMode == 2) linearSample = pqToLinear(linearSample);
+            else if (uniforms.colorMode == 1) linearSample = sdrToLinearP3(linearSample);
             else linearSample = srgbToLinear(linearSample);
             color += float4(linearSample, sampleColor.a) * (weightX * weightY / 16.0);
         }
@@ -159,8 +169,7 @@ float4 separableBlur(
     sampler frameSampler,
     float2 uv,
     float2 axisStep,
-    float radius,
-    uint quality
+    float radius
 ) {
     // Thirteen adjacent Gaussian samples make a continuous blur at large radii.
     // The old five widely spaced pairs exposed a visible square sampling grid.
@@ -184,24 +193,22 @@ float4 separableBlur(
 fragment float4 blurHorizontalFragment(
     PreviewVertex in [[stage_in]],
     texture2d<float> frame [[texture(0)]],
-    constant PreviewUniforms& uniforms [[buffer(0)]]
+    constant BlurPassUniforms& uniforms [[buffer(0)]]
 ) {
     constexpr sampler frameSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    const uint quality = uniforms.maskCounts.w > 0 ? 0 : uniforms.maskCounts.z;
     const float2 texel = 1.0 / float2(frame.get_width(), frame.get_height());
-    return separableBlur(frame, frameSampler, in.uv, float2(texel.x, 0.0), uniforms.blur.x, quality);
+    return separableBlur(frame, frameSampler, in.uv, float2(texel.x, 0.0), uniforms.radiusAndSampleStep.x);
 }
 
 fragment float4 blurVerticalFragment(
     PreviewVertex in [[stage_in]],
     texture2d<float> frame [[texture(0)]],
-    constant PreviewUniforms& uniforms [[buffer(0)]]
+    constant BlurPassUniforms& uniforms [[buffer(0)]]
 ) {
     constexpr sampler frameSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    const uint quality = uniforms.maskCounts.w > 0 ? 0 : uniforms.maskCounts.z;
     const float2 texel = 1.0 / float2(frame.get_width(), frame.get_height());
-    float4 color = separableBlur(frame, frameSampler, in.uv, float2(0.0, texel.y), uniforms.blur.y, quality);
-    if (uniforms.colorSpace.x <= 0.5 && uniforms.colorSpace.y <= 0.5) {
+    float4 color = separableBlur(frame, frameSampler, in.uv, float2(0.0, texel.y), uniforms.radiusAndSampleStep.y);
+    if (uniforms.colorMode == 0) {
         color.rgb = linearToSRGB(color.rgb);
     }
     return color;
@@ -248,13 +255,22 @@ float4 placeholderWorkingColor(float4 color, constant PreviewUniforms& uniforms)
     return color;
 }
 
+float4 privacyCoverPixel(float2 uv, float aspect, bool hasMedia, texture2d<float> media) {
+    if (!hasMedia) return float4(0.0, 0.0, 0.0, 1.0);
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float mediaAspect = float(media.get_width()) / max(float(media.get_height()), 1.0);
+    float2 crop = float2(min(aspect / mediaAspect, 1.0), min(mediaAspect / aspect, 1.0));
+    float4 image = media.sample(linearSampler, 0.5 + (uv - 0.5) * crop);
+    // The uploaded image is premultiplied. Use opaque black behind transparent pixels.
+    return float4(image.rgb, 1.0);
+}
+
 struct LiveOverlayUniforms {
     float4 rect;       // normalized output rectangle, top-left origin
     float4 crop;       // normalized source crop
     uint shape;
     uint outputMode;  // 0 sRGB, 1 Display P3, 2 HDR PQ
     float cornerRadius;
-    float padding;
     float frameCornerRadius;
     float outputAspect;
     float4 placeholder;
@@ -304,22 +320,12 @@ fragment float4 liveOverlayFragment(
     }
     float2 uv = parameters.crop.xy + local * parameters.crop.zw;
     float4 color;
-    if (parameters.placeholder.x > 0.5) {
+    if (parameters.placeholder.x > 1.5) {
+        float aspect = parameters.outputAspect * parameters.rect.z / max(parameters.rect.w, 0.0001);
+        color = privacyCoverPixel(local, aspect, parameters.placeholder.w > 0.5, overlay);
+    } else if (parameters.placeholder.x > 0.5) {
         float aspect = parameters.outputAspect * parameters.rect.z / max(parameters.rect.w, 0.0001);
         color = sourcePlaceholder(local, aspect, parameters.placeholder.y, parameters.placeholder.z > 0.5, overlay);
-    } else if (parameters.padding > 0.0) {
-        float4 sum = float4(0.0);
-        float weightSum = 0.0;
-        for (int y = -3; y <= 3; ++y) {
-            for (int x = -3; x <= 3; ++x) {
-                float weight = exp(-float(x * x + y * y) / 7.0);
-                float2 sampleUV = clamp(uv + float2(x, y) * parameters.padding / 3.0,
-                    parameters.crop.xy, parameters.crop.xy + parameters.crop.zw);
-                sum += overlay.sample(sampler2d, sampleUV) * weight;
-                weightSum += weight;
-            }
-        }
-        color = sum / weightSum;
     } else {
         color = overlay.sample(sampler2d, uv);
     }
@@ -519,6 +525,7 @@ fragment float4 previewFragment(
     texture2d<float> backgroundImage [[texture(3)]],
     texture2d<float> cursorImage [[texture(4)]],
     texture2d<float> fallbackImage [[texture(5)]],
+    texture2d<float> coverImage [[texture(6)]],
     constant PreviewUniforms& uniforms [[buffer(0)]],
     constant float4* blurMasks [[buffer(1)]],
     constant float4* privacyMasks [[buffer(2)]],
@@ -532,6 +539,10 @@ fragment float4 previewFragment(
             : float3(0.075, 0.085, 0.105);
         if (uniforms.colorSpace.x > 0.5) neutral *= 0.0203;
         return finishFrameOutput(float4(neutral, 1.0), in.uv, uniforms);
+    }
+    if (uniforms.cover.x != 0) {
+        float4 color = privacyCoverPixel(in.uv, uniforms.aspects.x, uniforms.cover.y != 0, coverImage);
+        return finishFrameOutput(placeholderWorkingColor(color, uniforms), in.uv, uniforms);
     }
     if (uniforms.safety.x == 0) {
         return finishFrameOutput(backgroundPixel(in.uv, backgroundImage, uniforms), in.uv, uniforms);

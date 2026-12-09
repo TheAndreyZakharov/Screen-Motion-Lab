@@ -46,6 +46,19 @@ enum WebcamShape: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+enum PrivacyCoverTarget: String, CaseIterable, Codable, Identifiable {
+    case screen, cameras, output
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .screen: "Screen only"
+        case .cameras: "Cameras only"
+        case .output: "Entire output"
+        }
+    }
+}
+
 struct WebcamConfiguration: Codable, Equatable {
     static let minimumCropSpan: Float = 0.05
     var enabled = false
@@ -957,6 +970,9 @@ struct ApplicationCameraRule: Codable, Equatable, Identifiable {
 }
 
 struct SceneConfiguration: Codable, Equatable {
+    static let maximumBlurRadius: Float = 512
+    static let webcamBlurRange: ClosedRange<Float> = 0.01 ... 1
+
     var schemaVersion = 1
     var sceneMode: SceneMode = .screen
     // Optional fields keep profiles written before live overlays decodable.
@@ -980,6 +996,8 @@ struct SceneConfiguration: Codable, Equatable {
     var cursorFollowOverlayPreference: Bool?
     var cursorFollowZoomPreference: Float?
     var blurRadius: Float = 16
+    var webcamBlurStrengthPreference: Float?
+    var privacyCoverBookmarks: [PrivacyCoverTarget: Data]?
     var blurMaskPadding: Float = 12
     var backgroundColor = RGBAColor(red: 0.055, green: 0.13, blue: 0.42, alpha: 1)
     var backgroundGradient: BackgroundGradientConfiguration? = .screenMotion
@@ -1024,6 +1042,11 @@ struct SceneConfiguration: Codable, Equatable {
     var adaptsQualityToThermalState = true
 
     static let standard = SceneConfiguration()
+
+    var webcamBlurStrength: Float {
+        get { webcamBlurStrengthPreference ?? 0.06 }
+        set { webcamBlurStrengthPreference = newValue }
+    }
 
     var webcam: WebcamConfiguration {
         get { webcamConfiguration ?? WebcamConfiguration() }
@@ -1156,7 +1179,10 @@ struct SceneConfiguration: Codable, Equatable {
         } ?? 60
         outputColorSpace = activeOutputColorSpace.rawValue
         if activeOutputColorSpace.isHDR { outputCodec = .hevc }
-        blurRadius = min(max(blurRadius, 0), 64)
+        blurRadius = min(max(blurRadius, 0), Self.maximumBlurRadius)
+        if let strength = webcamBlurStrengthPreference {
+            webcamBlurStrengthPreference = min(max(strength, Self.webcamBlurRange.lowerBound), Self.webcamBlurRange.upperBound)
+        }
         if let cursorFollowZoomPreference {
             self.cursorFollowZoomPreference = min(max(cursorFollowZoomPreference, 1), 4)
         }

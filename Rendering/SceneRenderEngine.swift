@@ -26,6 +26,7 @@ final class SceneRenderEngine {
         var activeWindowRect: NormalizedBlurMask?
         var privacyProtectionAvailable: Bool
         var emergencyPrivacyShieldActive: Bool
+        var privacyCovers: Set<PrivacyCoverTarget> = []
         var cursorState: CursorRenderState
         var backgroundTexture: MTLTexture?
         var cursorImageTexture: MTLTexture?
@@ -77,6 +78,7 @@ final class SceneRenderEngine {
     private var backgroundMedia: BackgroundMedia?
     private var sourceFallbackMedia: BackgroundMedia?
     private var sourceFallbackGeneration: UInt64 = 0
+    private var privacyCoverMedia: [PrivacyCoverTarget: BackgroundMedia] = [:]
     private var cursorImageLoadGeneration: UInt64 = 0
     private var frozenSource: CVPixelBuffer?
     private var frozenMetadata: CapturedFrameMetadata?
@@ -94,10 +96,8 @@ final class SceneRenderEngine {
     // Accessed only on renderQueue; inFlightFrames serializes GPU use of this intermediate texture.
     private var syphonConvertedTexture: MTLTexture?
     // Blur targets are half-resolution or smaller and are reused on the render queue.
-    private var blurReducedTexture: MTLTexture?
-    private var blurHorizontalTexture: MTLTexture?
-    private var blurVerticalTexture: MTLTexture?
-    private var blurTextureSize = CGSize.zero
+    private var sourceBlurTargets: BlurTextureSet?
+    private var cameraBlurTargets: [UUID?: BlurTextureSet] = [:]
     private var outputPoolFreeBufferObserver: NSObjectProtocol?
     private var poolSize = CGSize.zero
     private var captureIsActive = false
@@ -341,6 +341,8 @@ final class SceneRenderEngine {
         let shaderCursorColor = Self.shaderColor(scene.cursor.color, colorSpace: outputColorSpace)
         let shaderClickColor = Self.shaderColor(scene.cursor.clickColor, colorSpace: outputColorSpace)
         let privacyMasksChanged = parameters.privacyMasks != nextPrivacyMasks
+        let blurActivated = (parameters.scene.blurMode != .entireFrame && scene.blurMode == .entireFrame)
+            || (!parameters.scene.webcam.isBlurred && scene.webcam.isBlurred)
         let backgroundImageChanged = parameters.scene.backgroundImageBookmark != scene.backgroundImageBookmark
         let fallbackChanged = parameters.scene.sourceFallbackBookmark != scene.sourceFallbackBookmark
         if fallbackChanged {
@@ -348,6 +350,10 @@ final class SceneRenderEngine {
             sourceFallbackMedia = nil
         }
         let fallbackGeneration = sourceFallbackGeneration
+        let changedCovers = PrivacyCoverTarget.allCases.filter {
+            parameters.scene.privacyCoverBookmarks?[$0] != scene.privacyCoverBookmarks?[$0]
+        }
+        for target in changedCovers { privacyCoverMedia.removeValue(forKey: target) }
         let cursorSettings = scene.cursor
         let cursorImageChanged = parameters.scene.cursor.imageBookmark != cursorSettings.imageBookmark
         if backgroundImageChanged {
@@ -373,6 +379,7 @@ final class SceneRenderEngine {
             activeWindowRect: parameters.activeWindowRect,
             privacyProtectionAvailable: privacyProtectionAvailable,
             emergencyPrivacyShieldActive: parameters.emergencyPrivacyShieldActive,
+            privacyCovers: parameters.privacyCovers,
             cursorState: parameters.cursorState,
             backgroundTexture: backgroundImageChanged ? nil : parameters.backgroundTexture,
             cursorImageTexture: cursorImageChanged ? nil : parameters.cursorImageTexture,
@@ -394,7 +401,13 @@ final class SceneRenderEngine {
                 self?.loadCursorImageTexture(bookmark, generation: cursorImageLoadGeneration)
             }
         }
-        if (privacyMasksChanged || !privacyProtectionAvailable
+        for target in changedCovers {
+            guard let bookmark = scene.privacyCoverBookmarks?[target] else { continue }
+            backgroundLoadQueue.async { [weak self] in
+                self?.loadPrivacyCover(bookmark, target: target)
+            }
+        }
+        if (privacyMasksChanged || blurActivated || !privacyProtectionAvailable
             || (scene.sceneMode == .selectedWindowOnBackground && foregroundWindowRect == nil))
             && !outputFrames.latest.isSourcePlaceholder {
             outputFrames.clear()
@@ -425,6 +438,19 @@ final class SceneRenderEngine {
         lock.unlock()
         if active { outputFrames.clear() }
         scheduleRender()
+    }
+
+    func setPrivacyCovers(_ covers: Set<PrivacyCoverTarget>) {
+        let changed = lock.withLock {
+            guard parameters.privacyCovers != covers else { return false }
+            parameters.privacyCovers = covers
+            parameters.revision &+= 1
+            return true
+        }
+        if changed {
+            outputFrames.clear()
+            scheduleRender()
+        }
     }
 
     func setFrozen(_ frozen: Bool) {
@@ -479,10 +505,8 @@ final class SceneRenderEngine {
                 CVPixelBufferPoolFlush(pool, .excessBuffers)
             }
             self.syphonConvertedTexture = nil
-            self.blurReducedTexture = nil
-            self.blurHorizontalTexture = nil
-            self.blurVerticalTexture = nil
-            self.blurTextureSize = .zero
+            self.sourceBlurTargets = nil
+            self.cameraBlurTargets.removeAll()
             self.inFlightFrames.signal()
             NSLog(
                 "Screen Motion Lab released reusable GPU resources after %@ memory pressure.",
@@ -524,10 +548,8 @@ final class SceneRenderEngine {
             self.poolSize = .zero
             self.poolPixelFormat = 0
             self.syphonConvertedTexture = nil
-            self.blurReducedTexture = nil
-            self.blurHorizontalTexture = nil
-            self.blurVerticalTexture = nil
-            self.blurTextureSize = .zero
+            self.sourceBlurTargets = nil
+            self.cameraBlurTargets.removeAll()
             self.inFlightFrames.signal()
         }
     }
@@ -603,6 +625,7 @@ final class SceneRenderEngine {
             self.lock.lock()
             let currentParameters = self.parameters
             let currentOverlayRevision = self.overlayRevision
+            let activeCapture = self.captureIsActive
             let frozenSource = self.frozenSource
             let frozenCameraPose = self.frozenCameraPose
             let frozenCursorState = self.frozenCursorState
@@ -631,7 +654,9 @@ final class SceneRenderEngine {
                 : CMClockGetTime(CMClockGetHostTimeClock())
 
             let source = frozenSource ?? snapshot.pixelBuffer
-            if source != nil || snapshot.sourceUnavailable {
+            let covers = currentParameters.privacyCovers
+            let mainCover = currentParameters.scene.webcamOnly ? PrivacyCoverTarget.cameras : .screen
+            if source != nil || snapshot.sourceUnavailable || (activeCapture && (covers.contains(.output) || covers.contains(mainCover))) {
                 if !self.render(
                     source: source,
                     metadata: frozenSource == nil ? snapshot.metadata : frozenMetadata,
@@ -653,7 +678,9 @@ final class SceneRenderEngine {
                     self.inFlightFrames.signal()
                 }
             } else {
-                self.lock.withLock { self.sourceFallbackMedia }?.setPlaying(false)
+                let (fallback, covers) = self.lock.withLock { (self.sourceFallbackMedia, self.privacyCoverMedia) }
+                fallback?.setPlaying(false)
+                for media in covers.values { media.setPlaying(false) }
                 self.inFlightFrames.signal()
                 self.outputFrames.clear()
             }
@@ -701,32 +728,63 @@ final class SceneRenderEngine {
         let outputEpoch = outputFrames.latest.epoch
         let overlaySnapshot = liveOverlaySources?.snapshot()
         let scene = parameters.scene
+        var compositionScene = scene
+        if scene.webcamOnly {
+            compositionScene.sceneMode = .screen
+            compositionScene.camera.mode = .fullScreen
+            compositionScene.blurMode = scene.webcam.isBlurred ? .entireFrame : .off
+            compositionScene.blurRadius = Float(min(scene.outputWidth, scene.outputHeight)) * scene.webcamBlurStrength
+        }
+        let coverWholeOutput = parameters.privacyCovers.contains(.output)
+        let coverBase = coverWholeOutput || parameters.privacyCovers.contains(scene.webcamOnly ? .cameras : .screen)
+        let coverCameras = parameters.privacyCovers.contains(.cameras)
+        let showsOverlays = parameters.privacyProtectionAvailable && !parameters.emergencyPrivacyShieldActive && !coverWholeOutput
+        let baseCoverTarget: PrivacyCoverTarget = coverWholeOutput ? .output : (scene.webcamOnly ? .cameras : .screen)
+        let (backgroundMedia, fallbackMedia, covers) = lock.withLock {
+            (self.backgroundMedia, self.sourceFallbackMedia, self.privacyCoverMedia)
+        }
+        var visibleCoverTargets = Set<PrivacyCoverTarget>()
+        if !parameters.emergencyPrivacyShieldActive {
+            if coverBase { visibleCoverTargets.insert(baseCoverTarget) }
+            if coverCameras && showsOverlays && ((scene.webcam.enabled && !scene.webcamOnly)
+                || scene.additionalCameras.contains(where: { $0.layout.enabled })) {
+                visibleCoverTargets.insert(.cameras)
+            }
+        }
+        var coverFrames: [PrivacyCoverTarget: BackgroundMedia.Frame] = [:]
+        for (target, media) in covers {
+            let visible = visibleCoverTargets.contains(target)
+            media.setPlaying(visible)
+            if visible { coverFrames[target] = media.currentFrame(textureCache: textureCache) ?? media.staticFrame }
+        }
+        let baseCoverTexture = coverBase ? coverFrames[baseCoverTarget]?.texture : nil
+        let animatedCover = visibleCoverTargets.contains { covers[$0]?.isAnimated == true }
         let lastGeometry = lastSourceGeometry.flatMap { geometry in
             geometry.mode == scene.sceneMode && geometry.webcamOnly == scene.webcamOnly
                 && (scene.sceneMode == .screen || geometry.selectedWindowID == scene.selectedWindowID)
                 ? geometry : nil
         }
-        let windowMissing = scene.sceneMode == .selectedWindowOnBackground
+        let windowMissing = compositionScene.sceneMode == .selectedWindowOnBackground
             && scene.selectedWindowID != nil && parameters.foregroundWindowRect == nil && lastGeometry != nil
         let activeSource = scene.webcamOnly ? overlaySnapshot?.camera : source
         let mainMissing = activeSource == nil || windowMissing
         let source = mainMissing ? nil : activeSource
         let missingDisplays = Array((metadata?.unavailableDisplays ?? []).prefix(32))
-        let missingOverlays = (scene.webcam.enabled && !scene.webcamOnly && overlaySnapshot?.camera == nil)
-            || scene.additionalCameras.contains { $0.layout.enabled && overlaySnapshot?.cameraFrames[$0.source] == nil }
+        let missingOverlays = (!coverCameras && (
+            (scene.webcam.enabled && !scene.webcamOnly && overlaySnapshot?.camera == nil)
+            || scene.additionalCameras.contains { $0.layout.enabled && overlaySnapshot?.cameraFrames[$0.source] == nil }))
             || scene.webOverlays.contains { $0.enabled && $0.sourceURL != nil && overlaySnapshot?.webImages[$0.id] == nil }
         let animatesPlaceholder = !parameters.emergencyPrivacyShieldActive
-            && (mainMissing || !missingDisplays.isEmpty || (parameters.privacyProtectionAvailable && missingOverlays))
-        let (backgroundMedia, fallbackMedia) = lock.withLock { (self.backgroundMedia, self.sourceFallbackMedia) }
+            && ((!coverBase && (mainMissing || !missingDisplays.isEmpty)) || (showsOverlays && missingOverlays))
         fallbackMedia?.setPlaying(animatesPlaceholder)
         let fallbackFrame = animatesPlaceholder ? fallbackMedia?.currentFrame(textureCache: textureCache) : nil
         let placeholderPhase = parameters.systemReduceMotionEnabled ? Float(0)
             : Float(CACurrentMediaTime().truncatingRemainder(dividingBy: 1.25) / 1.25)
-        let foreground = mainMissing
+        let foreground = scene.webcamOnly ? nil : mainMissing
             ? lastGeometry?.foreground ?? (scene.sceneMode == .selectedWindowOnBackground
                 ? NormalizedBlurMask(x: 0, y: 0, width: 1, height: 1) : nil)
             : parameters.foregroundWindowRect
-        let mediaFrame = backgroundMedia?.currentFrame(textureCache: textureCache)
+        let mediaFrame = coverBase ? nil : backgroundMedia?.currentFrame(textureCache: textureCache)
         let backgroundTexture = mediaFrame?.texture ?? parameters.backgroundTexture
 
         let width = parameters.scene.outputWidth
@@ -739,7 +797,7 @@ final class SceneRenderEngine {
               let destination = makeOutputBuffer(width: width, height: height, colorSpace: outputColorSpace) else { return false }
         let outputMetalFormat: MTLPixelFormat = isHDR ? .rgba16Float : .bgra8Unorm
         var sourceTextureReference: CVMetalTexture?
-        if let source {
+        if let source, !coverBase {
             let format: MTLPixelFormat = CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_64RGBAHalf
                 ? .rgba16Float : .bgra8Unorm
             let result = CVMetalTextureCacheCreateTextureFromImage(
@@ -872,7 +930,7 @@ final class SceneRenderEngine {
                 Float(height)
             ),
             appearance: SIMD4<Float>(
-                parameters.scene.blurRadius,
+                compositionScene.blurRadius,
                 parameters.scene.windowCornerRadius,
                 parameters.scene.windowBorderWidth,
                 parameters.scene.windowShadowRadius
@@ -884,16 +942,16 @@ final class SceneRenderEngine {
                 Float(width) / Float(height)
             ),
             modes: SIMD4<UInt32>(
-                parameters.scene.blurMode.shaderValue,
-                parameters.scene.sceneMode.shaderValue,
-                (parameters.scene.camera.mode == .fullScreen && parameters.scene.sceneMode == .screen)
-                    || parameters.scene.sceneMode == .selectedWindowOnBackground
+                compositionScene.blurMode.shaderValue,
+                compositionScene.sceneMode.shaderValue,
+                (compositionScene.camera.mode == .fullScreen && compositionScene.sceneMode == .screen)
+                    || compositionScene.sceneMode == .selectedWindowOnBackground
                     ? FitMode.fit.shaderValue
-                    : parameters.scene.fitMode.shaderValue,
-                UInt32(parameters.blurMasks.count)
+                    : compositionScene.fitMode.shaderValue,
+                scene.webcamOnly ? 0 : UInt32(parameters.blurMasks.count)
             ),
             maskCounts: SIMD4<UInt32>(
-                UInt32(parameters.privacyMasks.count),
+                scene.webcamOnly ? 0 : UInt32(parameters.privacyMasks.count),
                 foreground == nil ? 0 : 1,
                 parameters.scene.performanceProfile.shaderValue,
                 shouldThrottle ? 1 : 0
@@ -931,7 +989,7 @@ final class SceneRenderEngine {
                 cursorSettings.shadowEnabled ? 1 : 0,
                 cursorSettings.highlightEnabled ? 1 : 0,
                 cursorSettings.style.shaderValue,
-                cursorState.pointerVisible ? 1 : 0
+                cursorState.pointerVisible && !scene.webcamOnly ? 1 : 0
             ),
             clickOptions: SIMD4<Float>(
                 cursorSettings.clickRingEnabled ? 1 : 0,
@@ -951,66 +1009,41 @@ final class SceneRenderEngine {
                 parameters.scene.placementPositionY,
                 0
             ),
-            colorSpace: SIMD4<Float>(isHDR ? 1 : 0, outputColorSpace.requiresWideGamut ? 1 : 0, 0, 0),
-            blur: .zero,
-            alwaysBlur: SIMD4<UInt32>(UInt32(parameters.alwaysBlurMasks.count), 0, 0, 0),
-            placeholder: SIMD4(mainMissing ? 1 : 0, placeholderPhase, fallbackFrame == nil ? 0 : 1, Float(missingDisplays.count))
+            colorSpace: SIMD4<Float>(isHDR ? 1 : 0, outputColorSpace.requiresWideGamut ? 1 : 0, scene.webcamOnly ? 1 : 0, 0),
+            alwaysBlur: SIMD4<UInt32>(scene.webcamOnly ? 0 : UInt32(parameters.alwaysBlurMasks.count), 0, 0, 0),
+            placeholder: SIMD4(mainMissing ? 1 : 0, placeholderPhase, fallbackFrame == nil ? 0 : 1,
+                               scene.webcamOnly ? 0 : Float(missingDisplays.count)),
+            cover: SIMD2<UInt32>(coverBase ? 1 : 0, baseCoverTexture == nil ? 0 : 1)
         )
 
-        let needsSourceBlur = !mainMissing && parameters.privacyProtectionAvailable
+        let needsSourceBlur = !coverBase && !mainMissing && parameters.privacyProtectionAvailable
             && !parameters.emergencyPrivacyShieldActive
-            && (parameters.scene.blurRadius > 0 || !parameters.alwaysBlurMasks.isEmpty) && (
-            parameters.scene.blurMode == .entireFrame
-                || (parameters.scene.blurMode == .selectedWindows && !parameters.blurMasks.isEmpty)
-                || (parameters.scene.blurMode == .background && parameters.scene.sceneMode == .screen)
-                || !parameters.alwaysBlurMasks.isEmpty
+            && (compositionScene.blurRadius > 0 || uniforms.alwaysBlur.x > 0) && (
+            compositionScene.blurMode == .entireFrame
+                || (compositionScene.blurMode == .selectedWindows && uniforms.modes.w > 0)
+                || (compositionScene.blurMode == .background && compositionScene.sceneMode == .screen)
+                || uniforms.alwaysBlur.x > 0
         )
         var blurredSourceTexture: MTLTexture?
         if needsSourceBlur {
-            guard let blurDownsamplePipeline,
-                  let blurHorizontalPipeline,
-                  let blurVerticalPipeline,
-                  let blurTargets = makeBlurTextures(
-                    sourceTexture: sourceTexture,
-                    sourceContentRect: sourceContentRect,
-                    outputSize: CGSize(width: width, height: height)
-                  ) else {
-                onOutputRenderFailure?("Metal could not allocate the reduced-resolution blur targets.")
-                return false
-            }
-            uniforms.blur = blurParameters(
-                scene: parameters.scene,
+            let radius = sourceBlurRadius(
+                scene: compositionScene,
                 cameraPose: cameraPose,
                 sourceAspect: sourceAspect,
-                foreground: parameters.foregroundWindowRect?.metalValue ?? SIMD4<Float>(0, 0, 1, 1),
+                foreground: foreground?.metalValue ?? SIMD4<Float>(0, 0, 1, 1),
                 outputSize: CGSize(width: width, height: height),
-                sourceContentRect: sourceContentRect,
-                blurSize: blurTargets.size,
-                minimumRadius: parameters.alwaysBlurMasks.isEmpty ? 0 : 40
+                minimumRadius: uniforms.alwaysBlur.x == 0 ? 0 : 40
             )
-            guard encodeBlurPass(
-                source: sourceTexture,
-                destination: blurTargets.reduced,
-                pipeline: blurDownsamplePipeline,
-                commandBuffer: commandBuffer,
-                uniforms: &uniforms
-            ), encodeBlurPass(
-                source: blurTargets.reduced,
-                destination: blurTargets.horizontal,
-                pipeline: blurHorizontalPipeline,
-                commandBuffer: commandBuffer,
-                uniforms: &uniforms
-            ), encodeBlurPass(
-                source: blurTargets.horizontal,
-                destination: blurTargets.vertical,
-                pipeline: blurVerticalPipeline,
-                commandBuffer: commandBuffer,
-                uniforms: &uniforms
-            ) else {
+            guard let targets = makeBlurTextures(for: sourceTexture, crop: sourceContentRect, radius: radius,
+                                                 maximumEdge: min(1600, max(width, height)), reusing: sourceBlurTargets),
+                  encodeGaussianBlur(source: sourceTexture, targets: targets, crop: sourceContentRect,
+                                     radius: radius, colorMode: isHDR ? (scene.webcamOnly ? 3 : 2) : (outputColorSpace.requiresWideGamut ? 1 : 0),
+                                     commandBuffer: commandBuffer) else {
                 onOutputRenderFailure?("Metal could not encode the reduced-resolution blur passes.")
                 return false
             }
-            blurredSourceTexture = blurTargets.vertical
+            sourceBlurTargets = targets
+            blurredSourceTexture = targets.vertical
         }
 
         let pass = MTLRenderPassDescriptor()
@@ -1026,6 +1059,7 @@ final class SceneRenderEngine {
         encoder.setFragmentTexture(backgroundTexture ?? fallbackBackgroundTexture, index: 3)
         encoder.setFragmentTexture(parameters.cursorImageTexture ?? fallbackCursorTexture, index: 4)
         encoder.setFragmentTexture(fallbackFrame?.texture ?? fallbackBackgroundTexture, index: 5)
+        encoder.setFragmentTexture(baseCoverTexture ?? fallbackBackgroundTexture, index: 6)
         // This buffer is always bound even when the current frame has no missing displays.
         var emptyDisplay = SIMD4<Float>.zero
         if missingDisplays.isEmpty {
@@ -1061,7 +1095,7 @@ final class SceneRenderEngine {
         }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
-        let liveOverlayLifetimes = parameters.privacyProtectionAvailable && !parameters.emergencyPrivacyShieldActive
+        let liveOverlayLifetimes = showsOverlays
             ? encodeLiveOverlays(
                 on: commandBuffer,
                 destination: outputTexture,
@@ -1069,6 +1103,8 @@ final class SceneRenderEngine {
                 snapshot: overlaySnapshot,
                 textureCache: textureCache,
                 fallbackTexture: fallbackFrame?.texture,
+                coverCameras: coverCameras,
+                cameraCoverTexture: coverFrames[.cameras]?.texture,
                 placeholderPhase: placeholderPhase,
                 contentAspect: sourceAspect * CGFloat((parameters.foregroundWindowRect?.metalValue.z ?? 1) / max(parameters.foregroundWindowRect?.metalValue.w ?? 1, 0.001)),
                 activeWindowWidth: parameters.activeWindowRect.map { CGFloat($0.width) * min(1, sourceAspect / (CGFloat(width) / CGFloat(height))) * CGFloat(cameraPose.zoom) }
@@ -1094,6 +1130,7 @@ final class SceneRenderEngine {
         let toneMappedTextureLifetime = toneMappedSyphonTexture
         let backgroundTextureLifetime = mediaFrame?.lifetime
         let backgroundPixelBufferLifetime = mediaFrame?.pixelBuffer
+        let retainedCoverFrames = coverFrames
 
         // Serialize submission with scene updates and discard source frames
         // that were already superseded while this render was being prepared.
@@ -1123,22 +1160,22 @@ final class SceneRenderEngine {
                configurationIsCurrent,
                sourceIsCurrent {
                 outputFrameStore.publish(destination, presentationTime: presentationTime, ifEpoch: outputEpoch,
-                                         isSourcePlaceholder: mainMissing && !parameters.emergencyPrivacyShieldActive)
+                                         isSourcePlaceholder: mainMissing && !coverBase && !parameters.emergencyPrivacyShieldActive)
                 if syphonConversionRequired,
                    toneMappedTextureLifetime == nil,
                    self.syphonOutput?.hasClients == true {
                     try? self.syphonOutput?.setEnabled(false)
                     self.onOutputRenderFailure?("Syphon could not allocate its color-converted output texture.")
                 }
-                let animatedBackground = parameters.scene.backgroundGradient?.animationEnabled == true
-                    || backgroundMedia?.isAnimated == true
+                let animatedBackground = !coverBase && (parameters.scene.backgroundGradient?.animationEnabled == true
+                    || backgroundMedia?.isAnimated == true)
                 let animatedPlaceholder = animatesPlaceholder
                     && (!parameters.systemReduceMotionEnabled || fallbackMedia?.isAnimated == true)
-                if captureIsActive && (!isFrozen || animatedPlaceholder) && (animatedBackground || animatedPlaceholder || self.cameraDirector.isAnimating(configuration: Self.effectiveCameraConfiguration(
+                if captureIsActive && (!isFrozen || animatedPlaceholder || animatedCover) && (animatedBackground || animatedPlaceholder || animatedCover || self.cameraDirector.isAnimating(configuration: Self.effectiveCameraConfiguration(
                     parameters.scene.camera,
                     systemReduceMotionEnabled: parameters.systemReduceMotionEnabled
                 ))) {
-                    let maximumRate = animatedBackground ? 30 : animatedPlaceholder ? 20 : 120
+                    let maximumRate = animatedBackground || animatedCover ? 30 : animatedPlaceholder ? 20 : 120
                     let frameRate = min(max(parameters.scene.outputFramesPerSecond, 1), maximumRate)
                     self.scheduleAnimationTick(frameRate: frameRate)
                 }
@@ -1154,6 +1191,7 @@ final class SceneRenderEngine {
             _ = backgroundTextureLifetime
             _ = backgroundPixelBufferLifetime
             _ = fallbackFrame
+            _ = retainedCoverFrames
             _ = liveOverlayLifetimes
             self.inFlightFrames.signal()
         }
@@ -1177,10 +1215,13 @@ final class SceneRenderEngine {
         var shape: UInt32
         var outputMode: UInt32
         var cornerRadius: Float
-        var padding: Float = 0
         var frameCornerRadius: Float
         var outputAspect: Float
         var placeholder: SIMD4<Float>
+    }
+
+    private enum OverlayFill: Float {
+        case live = 0, missing = 1, cover = 2
     }
 
     private func encodeLiveOverlays(
@@ -1190,14 +1231,18 @@ final class SceneRenderEngine {
         snapshot: LiveOverlaySources.Snapshot?,
         textureCache: CVMetalTextureCache,
         fallbackTexture: MTLTexture?,
+        coverCameras: Bool,
+        cameraCoverTexture: MTLTexture?,
         placeholderPhase: Float,
         contentAspect: CGFloat,
         activeWindowWidth: CGFloat?
     ) -> [CVMetalTexture] {
         guard let snapshot, let placeholderTexture = fallbackTexture ?? fallbackBackgroundTexture,
               let pipeline = scene.activeOutputColorSpace.isHDR ? liveOverlayHDRPipeline : liveOverlaySDRPipeline else { return [] }
-        var layers: [(MTLTexture, CGRect, SIMD4<Float>, UInt32, Float, Bool)] = []
+        let fullCrop = SIMD4<Float>(0, 0, 1, 1)
+        var layers: [(MTLTexture, CGRect, SIMD4<Float>, UInt32, OverlayFill)] = []
         var lifetimes: [CVMetalTexture] = []
+        var blurredLayers = Set<UUID?>()
 
         // Regions of the same window share one CVMetalTexture for this composition.
         var textures: [ObjectIdentifier: MTLTexture] = [:]
@@ -1208,7 +1253,7 @@ final class SceneRenderEngine {
 
         func appendCamera(_ webcam: WebcamConfiguration, frame: CVPixelBuffer?, layerID: UUID?, forceBlur: Bool = false) {
             let texture: MTLTexture?
-            if let frame {
+            if let frame, !coverCameras {
                 let sourceID = ObjectIdentifier(frame)
                 if let existing = textures[sourceID] {
                     texture = existing
@@ -1230,9 +1275,9 @@ final class SceneRenderEngine {
                 texture = nil
             }
             let previousAspect = layerID.flatMap { cameraLayerAspects[$0] } ?? (layerID == nil ? primaryCameraAspect : nil)
-            let cameraAspect = texture.map { CGFloat($0.width) / CGFloat(max($0.height, 1)) }
+            let cameraAspect = frame.map { CGFloat(CVPixelBufferGetWidth($0)) / CGFloat(max(CVPixelBufferGetHeight($0), 1)) }
                 ?? previousAspect ?? (16.0 / 9.0)
-            if texture != nil {
+            if frame != nil {
                 if let layerID { cameraLayerAspects[layerID] = cameraAspect }
                 else { primaryCameraAspect = cameraAspect }
             }
@@ -1241,13 +1286,36 @@ final class SceneRenderEngine {
             let size = webcam.presentationSize(width: width, outputAspect: outputAspect, sourceAspect: cameraAspect)
             let target = webcam.placementRect(size: size)
             let previousRect = layerID.flatMap { cameraLayerPositions[$0]?.rect } ?? (layerID == nil ? smoothedWebcamRect : nil)
-            let rect = texture == nil
+            let rect = frame == nil
                 ? previousRect ?? smoothWebcamRect(toward: target, layerID: layerID)
                 : smoothWebcamRect(toward: target, layerID: layerID)
+            if coverCameras {
+                layers.append((cameraCoverTexture ?? placeholderTexture, rect, fullCrop, webcam.shape.shaderValue, .cover))
+                return
+            }
             let sourceCrop = webcam.sourceCrop(cameraAspect: cameraAspect)
             let crop = SIMD4(Float(sourceCrop.minX), Float(sourceCrop.minY), Float(sourceCrop.width), Float(sourceCrop.height))
-            layers.append((texture ?? placeholderTexture, rect, crop, webcam.shape.shaderValue,
-                           webcam.isBlurred || forceBlur ? 0.012 : 0, texture == nil))
+            guard let texture else {
+                layers.append((placeholderTexture, rect, fullCrop, webcam.shape.shaderValue, .missing))
+                return
+            }
+            if webcam.isBlurred || forceBlur {
+                let strength = CGFloat(forceBlur ? max(0.1, scene.webcamBlurStrength) : scene.webcamBlurStrength)
+                let cropAspect = cameraAspect * sourceCrop.width / max(sourceCrop.height, 0.0001)
+                let radius = SIMD2(Float(strength * min(1, 1 / cropAspect)), Float(strength * min(1, cropAspect)))
+                if let targets = makeBlurTextures(for: texture, crop: sourceCrop, radius: radius, maximumEdge: 384,
+                                                  reusing: cameraBlurTargets[layerID]),
+                   encodeGaussianBlur(source: texture, targets: targets, crop: sourceCrop, radius: radius,
+                                      colorMode: 0, commandBuffer: commandBuffer) {
+                    cameraBlurTargets[layerID] = targets
+                    blurredLayers.insert(layerID)
+                    layers.append((targets.vertical, rect, fullCrop, webcam.shape.shaderValue, .live))
+                } else {
+                    layers.append((placeholderTexture, rect, fullCrop, webcam.shape.shaderValue, .cover))
+                }
+            } else {
+                layers.append((texture, rect, crop, webcam.shape.shaderValue, .live))
+            }
         }
 
         if scene.webcam.enabled && !scene.webcamOnly {
@@ -1269,13 +1337,14 @@ final class SceneRenderEngine {
         }
         cameraLayerPositions = cameraLayerPositions.filter { liveLayerIDs.contains($0.key) }
         cameraLayerAspects = cameraLayerAspects.filter { liveLayerIDs.contains($0.key) }
+        cameraBlurTargets = cameraBlurTargets.filter { blurredLayers.contains($0.key) }
 
         for overlay in scene.webOverlays where overlay.enabled {
             let rect = overlay.frameRect
             guard let image = snapshot.webImages[overlay.id], let loader = liveOverlayTextureLoader else {
                 cachedWebTextures[overlay.id] = nil
                 if overlay.sourceURL != nil {
-                    layers.append((placeholderTexture, rect, SIMD4<Float>(0, 0, 1, 1), 0, 0, true))
+                    layers.append((placeholderTexture, rect, fullCrop, 0, .missing))
                 }
                 continue
             }
@@ -1286,7 +1355,7 @@ final class SceneRenderEngine {
                 texture = loaded
                 cachedWebTextures[overlay.id] = (image, loaded)
             } else { continue }
-            layers.append((texture, rect, SIMD4<Float>(0, 0, 1, 1), 0, 0, false))
+            layers.append((texture, rect, fullCrop, 0, .live))
         }
         cachedWebTextures = cachedWebTextures.filter { key, _ in
             scene.webOverlays.contains(where: { $0.id == key && $0.enabled })
@@ -1300,7 +1369,7 @@ final class SceneRenderEngine {
         encoder.setRenderPipelineState(pipeline)
         let outputWidth = CGFloat(destination.width)
         let outputHeight = CGFloat(destination.height)
-        for (texture, rect, crop, shape, blur, missing) in layers {
+        for (texture, rect, crop, shape, fill) in layers {
             guard rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite else { continue }
             let left = Int(max(0, min(1, rect.minX)) * outputWidth)
             let top = Int(max(0, min(1, rect.minY)) * outputHeight)
@@ -1314,10 +1383,10 @@ final class SceneRenderEngine {
                 shape: shape,
                 outputMode: scene.activeOutputColorSpace.isHDR ? 2 : (scene.activeOutputColorSpace.requiresWideGamut ? 1 : 0),
                 cornerRadius: 0.16,
-                padding: blur,
                 frameCornerRadius: scene.frameCornerRadius / Float(max(scene.outputHeight, 1)),
                 outputAspect: Float(scene.outputWidth) / Float(max(scene.outputHeight, 1)),
-                placeholder: SIMD4(missing ? 1 : 0, placeholderPhase, fallbackTexture == nil ? 0 : 1, 0)
+                placeholder: SIMD4(fill.rawValue, placeholderPhase, fallbackTexture == nil ? 0 : 1,
+                                   fill == .cover && cameraCoverTexture === texture ? 1 : 0)
             )
             encoder.setFragmentTexture(texture, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LiveOverlayUniforms>.stride, index: 0)
@@ -1417,62 +1486,37 @@ final class SceneRenderEngine {
         return effective
     }
 
-    private func makeBlurTextures(
-        sourceTexture: MTLTexture,
-        sourceContentRect: CGRect,
-        outputSize: CGSize
-    ) -> BlurTextureSet? {
-        guard let device,
-              sourceContentRect.width > 0,
-              sourceContentRect.height > 0 else { return nil }
-        let contentWidth = max(1, Int((CGFloat(sourceTexture.width) * sourceContentRect.width).rounded()))
-        let contentHeight = max(1, Int((CGFloat(sourceTexture.height) * sourceContentRect.height).rounded()))
-        let outputLongEdge = Int(max(outputSize.width, outputSize.height))
-        let qualityLongEdge = min(1600, max(1, outputLongEdge))
-        let scale = min(0.4, CGFloat(qualityLongEdge) / CGFloat(max(contentWidth, contentHeight)))
-        let width = max(1, Int((CGFloat(contentWidth) * scale).rounded()))
-        let height = max(1, Int((CGFloat(contentHeight) * scale).rounded()))
+    private func makeBlurTextures(for source: MTLTexture, crop: CGRect, radius: SIMD2<Float>,
+                                  maximumEdge: Int, reusing cached: BlurTextureSet?) -> BlurTextureSet? {
+        guard let device, crop.width > 0, crop.height > 0 else { return nil }
+        let contentWidth = max(1, CGFloat(source.width) * crop.width)
+        let contentHeight = max(1, CGFloat(source.height) * crop.height)
+        let sourceRadius = max(CGFloat(radius.x) * contentWidth, CGFloat(radius.y) * contentHeight, 1)
+        // Limit the distance between Gaussian samples at high strengths.
+        let scale = min(0.4, CGFloat(maximumEdge) / max(contentWidth, contentHeight), 18 / sourceRadius)
+        let width = max(1, Int((contentWidth * scale).rounded()))
+        let height = max(1, Int((contentHeight * scale).rounded()))
         let size = CGSize(width: width, height: height)
+        if let cached, cached.size == size { return cached }
 
-        if blurTextureSize != size
-            || blurReducedTexture == nil
-            || blurHorizontalTexture == nil
-            || blurVerticalTexture == nil {
-            func makeTarget() -> MTLTexture? {
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba16Float,
-                    width: width,
-                    height: height,
-                    mipmapped: false
-                )
-                descriptor.storageMode = .private
-                descriptor.usage = [.renderTarget, .shaderRead]
-                return device.makeTexture(descriptor: descriptor)
-            }
-            guard let reduced = makeTarget(),
-                  let horizontal = makeTarget(),
-                  let vertical = makeTarget() else { return nil }
-            blurReducedTexture = reduced
-            blurHorizontalTexture = horizontal
-            blurVerticalTexture = vertical
-            blurTextureSize = size
-        }
-        guard let reduced = blurReducedTexture,
-              let horizontal = blurHorizontalTexture,
-              let vertical = blurVerticalTexture else { return nil }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        guard let reduced = device.makeTexture(descriptor: descriptor),
+              let horizontal = device.makeTexture(descriptor: descriptor),
+              let vertical = device.makeTexture(descriptor: descriptor) else { return nil }
         return BlurTextureSet(reduced: reduced, horizontal: horizontal, vertical: vertical, size: size)
     }
 
-    private func blurParameters(
+    private func sourceBlurRadius(
         scene: SceneConfiguration,
         cameraPose: CameraPose,
         sourceAspect: CGFloat,
         foreground: SIMD4<Float>,
         outputSize: CGSize,
-        sourceContentRect: CGRect,
-        blurSize: CGSize,
         minimumRadius: Float
-    ) -> SIMD4<Float> {
+    ) -> SIMD2<Float> {
         let foregroundAspect = sourceAspect * CGFloat(foreground.z) / max(CGFloat(foreground.w), 0.0001)
         let outputAspect = outputSize.width / max(outputSize.height, 1)
         var fitSize = CGSize(width: 1, height: 1)
@@ -1509,23 +1553,36 @@ final class SceneRenderEngine {
         let zoom = max(CGFloat(cameraPose.zoom), 0.5)
         let outputWidth = max(outputSize.width, 1)
         let outputHeight = max(outputSize.height, 1)
-        let effectRadius = scene.sceneMode == .screen
-            && scene.camera.mode == .smart
-            && scene.blurMode == .background
-            ? max(scene.blurRadius, 40) : scene.blurRadius
-        let effectiveRadius = max(effectRadius, minimumRadius)
-        let radiusX = CGFloat(effectiveRadius) * CGFloat(foreground.z)
-            / (outputWidth * max(contentSize.width, 0.0001) * zoom) * blurSize.width
-        let radiusY = CGFloat(effectiveRadius) * CGFloat(foreground.w)
-            / (outputHeight * max(contentSize.height, 0.0001) * zoom) * blurSize.height
-        let downsampleStepX = sourceContentRect.width / max(blurSize.width, 1)
-        let downsampleStepY = sourceContentRect.height / max(blurSize.height, 1)
-        return SIMD4<Float>(
-            Float(max(radiusX, 0.5)),
-            Float(max(radiusY, 0.5)),
-            Float(downsampleStepX),
-            Float(downsampleStepY)
+        let radius = CGFloat(max(scene.blurRadius, minimumRadius))
+        return SIMD2(
+            Float(radius * CGFloat(foreground.z) / (outputWidth * max(contentSize.width, 0.0001) * zoom)),
+            Float(radius * CGFloat(foreground.w) / (outputHeight * max(contentSize.height, 0.0001) * zoom))
         )
+    }
+
+    private struct BlurPassUniforms {
+        var crop: SIMD4<Float>
+        var radiusAndSampleStep: SIMD4<Float>
+        var colorMode: UInt32
+    }
+
+    private func encodeGaussianBlur(source: MTLTexture, targets: BlurTextureSet, crop: CGRect, radius: SIMD2<Float>,
+                                    colorMode: UInt32, commandBuffer: MTLCommandBuffer) -> Bool {
+        guard let blurDownsamplePipeline, let blurHorizontalPipeline, let blurVerticalPipeline else { return false }
+        let width = Float(targets.size.width)
+        let height = Float(targets.size.height)
+        var uniforms = BlurPassUniforms(
+            crop: SIMD4(Float(crop.minX), Float(crop.minY), Float(crop.width), Float(crop.height)),
+            radiusAndSampleStep: SIMD4(max(radius.x * width, 0.5), max(radius.y * height, 0.5),
+                                       Float(crop.width) / width, Float(crop.height) / height),
+            colorMode: colorMode
+        )
+        return encodeBlurPass(source: source, destination: targets.reduced, pipeline: blurDownsamplePipeline,
+                              commandBuffer: commandBuffer, uniforms: &uniforms)
+            && encodeBlurPass(source: targets.reduced, destination: targets.horizontal, pipeline: blurHorizontalPipeline,
+                              commandBuffer: commandBuffer, uniforms: &uniforms)
+            && encodeBlurPass(source: targets.horizontal, destination: targets.vertical, pipeline: blurVerticalPipeline,
+                              commandBuffer: commandBuffer, uniforms: &uniforms)
     }
 
     private func encodeBlurPass(
@@ -1533,7 +1590,7 @@ final class SceneRenderEngine {
         destination: MTLTexture,
         pipeline: MTLRenderPipelineState,
         commandBuffer: MTLCommandBuffer,
-        uniforms: inout SceneRenderUniforms
+        uniforms: inout BlurPassUniforms
     ) -> Bool {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = destination
@@ -1542,7 +1599,7 @@ final class SceneRenderEngine {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(source, index: 0)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<SceneRenderUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<BlurPassUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         return true
@@ -1708,6 +1765,18 @@ final class SceneRenderEngine {
         if applied { scheduleRender() }
     }
 
+    private func loadPrivacyCover(_ bookmark: Data, target: PrivacyCoverTarget) {
+        guard lock.withLock({ parameters.scene.privacyCoverBookmarks?[target] == bookmark }),
+              let device, let media = BackgroundMedia(bookmark: bookmark, device: device, playsImmediately: false) else { return }
+        let applied = lock.withLock {
+            guard parameters.scene.privacyCoverBookmarks?[target] == bookmark else { return false }
+            privacyCoverMedia[target] = media
+            parameters.revision &+= 1
+            return true
+        }
+        if applied { scheduleRender() }
+    }
+
     private func loadCursorImageTexture(_ bookmark: Data, generation: UInt64) {
         guard let device, let texture = Self.makeImageTexture(bookmark: bookmark, device: device) else { return }
         lock.lock()
@@ -1808,6 +1877,7 @@ private final class BackgroundMedia {
     private let startedAt = ProcessInfo.processInfo.systemUptime
 
     var isAnimated: Bool { videoOutput != nil || gifFrameEnds.count > 1 }
+    var staticFrame: Frame? { staticTexture.map { Frame(texture: $0, lifetime: nil, pixelBuffer: nil) } }
 
     init?(bookmark: Data, device: MTLDevice, playsImmediately: Bool = true) {
         var isStale = false
@@ -1937,8 +2007,24 @@ private final class BackgroundMedia {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxDimension
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return nil }
-        return try? MTKTextureLoader(device: device).newTexture(cgImage: image, options: [.SRGB: false])
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary),
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let width = image.width
+        let height = image.height
+        // ImageIO thumbnails can have different byte orders and alpha layouts.
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: colorSpace, bitmapInfo: bitmapInfo),
+              let data = context.data else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                        withBytes: data, bytesPerRow: context.bytesPerRow)
+        return texture
     }
 }
 
@@ -1966,7 +2052,7 @@ private struct SceneRenderUniforms {
     var clickPosition: SIMD4<Float>
     var placement: SIMD4<Float>
     var colorSpace: SIMD4<Float>
-    var blur: SIMD4<Float>
     var alwaysBlur: SIMD4<UInt32>
     var placeholder: SIMD4<Float>
+    var cover: SIMD2<UInt32>
 }
