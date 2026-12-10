@@ -27,6 +27,9 @@ xcodebuild \
   -arch arm64 \
   -derivedDataPath "$PROJECT_ROOT/build/SyphonDerived" \
   CODE_SIGNING_ALLOWED=NO \
+  GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+  MTL_ENABLE_DEBUG_INFO=NO \
+  "OTHER_CFLAGS=\$(inherited) -ffile-prefix-map=\"$PROJECT_ROOT=.\"" \
   build
 
 xcodebuild \
@@ -36,6 +39,9 @@ xcodebuild \
   -arch arm64 \
   -derivedDataPath "$DERIVED_DATA_PATH" \
   CODE_SIGNING_ALLOWED=NO \
+  GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+  MTL_ENABLE_DEBUG_INFO=NO \
+  "OTHER_SWIFT_FLAGS=\$(inherited) -file-prefix-map \"$PROJECT_ROOT=.\"" \
   SML_APP_BUNDLE_IDENTIFIER="$LOCAL_BUNDLE_ID.local-build-staging" \
   INFOPLIST_KEY_SMLLocalPersonalBuild=YES \
   build
@@ -46,17 +52,23 @@ if [[ ! -d "$APP_PATH" ]]; then
     exit 1
 fi
 
-EXTENSION_PATH="$APP_PATH/Contents/Library/SystemExtensions/ScreenMotionLabCamera.systemextension"
 EXTENSION_PRODUCT_PATH="$DERIVED_DATA_PATH/Build/Products/Debug/ScreenMotionLabCamera.systemextension"
-if [[ -d "$EXTENSION_PRODUCT_PATH" && ! -d "$EXTENSION_PATH" ]]; then
-    mkdir -p "$(dirname "$EXTENSION_PATH")"
-    ditto "$EXTENSION_PRODUCT_PATH" "$EXTENSION_PATH"
+if [[ ! -d "$EXTENSION_PRODUCT_PATH" ]]; then
+    echo "The local build did not produce ScreenMotionLabCamera.systemextension at: $EXTENSION_PRODUCT_PATH" >&2
+    exit 1
 fi
 
 mkdir -p "$LOCAL_OUTPUT_PATH"
-rm -rf "$LOCAL_APP_PATH"
-ditto "$APP_PATH" "$LOCAL_APP_PATH"
-INFO_PLIST="$LOCAL_APP_PATH/Contents/Info.plist"
+STAGING_PATH="$(mktemp -d "$LOCAL_OUTPUT_PATH/.package.XXXXXX")"
+trap 'rm -rf "$STAGING_PATH"' EXIT
+STAGED_APP_PATH="$STAGING_PATH/Screen Motion Lab.app"
+ditto "$APP_PATH" "$STAGED_APP_PATH"
+# Incremental builds can leave an older embedded copy in the app product.
+STAGED_EXTENSION_PATH="$STAGED_APP_PATH/Contents/Library/SystemExtensions/ScreenMotionLabCamera.systemextension"
+rm -rf "$STAGED_EXTENSION_PATH"
+mkdir -p "$(dirname "$STAGED_EXTENSION_PATH")"
+ditto "$EXTENSION_PRODUCT_PATH" "$STAGED_EXTENSION_PATH"
+INFO_PLIST="$STAGED_APP_PATH/Contents/Info.plist"
 set_plist_value() {
     local key="$1"
     local type="$2"
@@ -76,21 +88,30 @@ set_plist_value NSCameraUsageDescription string "Screen Motion Lab uses the came
 
 echo "Built with a local ad-hoc signature. No certificate, Developer ID, Apple Developer Team, notarization, or public-release credentials are used."
 echo "Core Media I/O activation may be restricted by macOS signing requirements; use the OBS virtual-camera route for this local build."
-LOCAL_EXTENSION_PATH="$LOCAL_APP_PATH/Contents/Library/SystemExtensions/ScreenMotionLabCamera.systemextension"
-if [[ -d "$LOCAL_EXTENSION_PATH" ]]; then
-    codesign --force --sign - "$LOCAL_EXTENSION_PATH"
-fi
-codesign --force --deep --sign - "$LOCAL_APP_PATH"
-codesign --verify --deep --strict "$LOCAL_APP_PATH"
-# Xcode may register its intermediate output. Only the packaged app uses the
-# normal bundle identifier and can be reopened by System Settings for it.
-"$LSREGISTER" -f -R "$LOCAL_APP_PATH"
+codesign --force --sign - "$STAGED_EXTENSION_PATH"
+codesign --force --deep --sign - "$STAGED_APP_PATH"
+codesign --verify --deep --strict "$STAGED_APP_PATH"
+
+while IFS= read -r -d '' file; do
+    if LC_ALL=C /usr/bin/grep -aFq -e "$HOME/" -e "$PROJECT_ROOT/" "$file"; then
+        echo "Local build path found in ${file#"$STAGED_APP_PATH/"}. The previous build was preserved." >&2
+        exit 1
+    fi
+done < <(find "$STAGED_APP_PATH" -type f -print0)
+
 ARCHIVE_NAME="ScreenMotionLab-macOS-arm64.zip"
 ARCHIVE_PATH="$LOCAL_OUTPUT_PATH/$ARCHIVE_NAME"
 CHECKSUM_PATH="$ARCHIVE_PATH.sha256"
-rm -f "$ARCHIVE_PATH" "$CHECKSUM_PATH"
-ditto -c -k --sequesterRsrc --keepParent "$LOCAL_APP_PATH" "$ARCHIVE_PATH"
-(cd "$LOCAL_OUTPUT_PATH" && shasum -a 256 "$ARCHIVE_NAME") > "$CHECKSUM_PATH"
+ditto -c -k --sequesterRsrc --keepParent "$STAGED_APP_PATH" "$STAGING_PATH/$ARCHIVE_NAME"
+(cd "$STAGING_PATH" && shasum -a 256 "$ARCHIVE_NAME") > "$STAGING_PATH/$ARCHIVE_NAME.sha256"
+
+rm -rf "$LOCAL_APP_PATH"
+mv "$STAGED_APP_PATH" "$LOCAL_APP_PATH"
+mv -f "$STAGING_PATH/$ARCHIVE_NAME" "$ARCHIVE_PATH"
+mv -f "$STAGING_PATH/$ARCHIVE_NAME.sha256" "$CHECKSUM_PATH"
+# Xcode may register its intermediate output. Only the packaged app uses the
+# normal bundle identifier and can be reopened by System Settings for it.
+"$LSREGISTER" -f -R "$LOCAL_APP_PATH"
 
 echo "Local app ready: $LOCAL_APP_PATH"
 echo "Portable app archive: $ARCHIVE_PATH"
